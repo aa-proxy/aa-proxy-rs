@@ -7989,6 +7989,18 @@ impl Bluetooth {
         };
         sdr_ui::set_current_phone_from_bt(&address.to_string(), phone_name);
 
+        // The hands-free guard from here on, not after the whole Wi-Fi bootstrap. The car's own
+        // hands-free link is up long before (SYNC 3 connects 10-15 s after the ignition), and until
+        // a second hands-free unit is connected Android rings in-band on it: a call then loses the
+        // microphone. Started after the bootstrap it came up ~20 s after SYNC's own link in a car run.
+        if crate::hfp_guard::enabled(bt_poweroff) {
+            crate::hfp_guard::spawn(
+                self.adapter.clone(),
+                bluer::Address(*address),
+                need_restart.resubscribe(),
+            );
+        }
+
         Self::send_params(wifi_config.clone(), &mut stream).await?;
 
         // Record this device as a known-good AA device (only when using wildcard connect)
@@ -8178,9 +8190,14 @@ impl Bluetooth {
                 // finish all bluetooth frames before disconnect
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 // handshake complete, now disconnect the device so it should
-                // connect to real HU for calls
-                if let Ok(device) = adapter.device(addr) {
-                    let _ = device.disconnect().await;
+                // connect to real HU for calls. Not with the hands-free guard on: that would drop
+                // the guard's link too (the phone then rings in-band on the car until it
+                // reconnects). The AA RFCOMM is closed above and the HSP stub below, the guard's
+                // own link stays; the guard disconnects the phone when the session ends.
+                if !crate::hfp_guard::enabled(bt_poweroff) {
+                    if let Ok(device) = adapter.device(addr) {
+                        let _ = device.disconnect().await;
+                    }
                 }
                 //
                 // --- UNREGISTER HSP ---

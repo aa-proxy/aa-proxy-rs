@@ -901,6 +901,11 @@ pub struct AppConfig {
     /// should keep routing call audio to aa-proxy-rs instead of dropping BT after
     /// the AA Wi-Fi setup phase.
     pub bt_sco_keep_bluetooth_alive: bool,
+    /// Keep aa-proxy-rs connected to the phone as a second, silent hands-free unit during the AA
+    /// session, so Android turns in-band ringing off. Fixes incoming calls without microphone on
+    /// head units that lose it with in-band ringing (e.g. Ford SYNC 3 with its own ringtone).
+    /// Needs Android 14+; not used together with `bt_sco`. Default: false.
+    pub bt_hfp_guard: bool,
     /// Keep the HSP control stream from the phone open and answer its AT commands with `OK`
     /// (instead of dropping it), so Android treats aa-proxy-rs as a headset and routes call audio
     /// to the SCO listener. Needs `bt_sco`; read at startup. Default: false.
@@ -1298,6 +1303,7 @@ impl Default for AppConfig {
             hu_button_handler: None,
             bt_sco: false,
             bt_sco_keep_bluetooth_alive: true,
+            bt_hfp_guard: false,
             bt_sco_hsp_responder: false,
             bt_sco_media_bridge_start_on_timeout: true,
             bt_sco_media_bridge: false,
@@ -1675,6 +1681,7 @@ impl AppConfig {
         }
         doc["bt_sco"] = value(self.bt_sco);
         doc["bt_sco_keep_bluetooth_alive"] = value(self.bt_sco_keep_bluetooth_alive);
+        doc["bt_hfp_guard"] = value(self.bt_hfp_guard);
         doc["bt_sco_hsp_responder"] = value(self.bt_sco_hsp_responder);
         doc["bt_sco_media_bridge_start_on_timeout"] =
             value(self.bt_sco_media_bridge_start_on_timeout);

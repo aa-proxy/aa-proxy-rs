@@ -99,6 +99,11 @@
           "description": "Per-attempt limit [seconds, 0 = off] when the Pi connects to the known phone: abort a pending attempt after this long instead of the built-in 20 s, so a phone that comes into range is noticed sooner. Values are clamped to 5-20. Connection times differ between Bluetooth controllers, so test the value on your hardware: a too short limit cuts connections that would succeed.",
           "advanced": true
         },
+        "bt_hfp_guard": {
+          "typ": "boolean",
+          "description": "Keep aa-proxy-rs connected to the phone as a second, silent hands-free device during the Android Auto session, so the phone turns in-band ringing off. Fixes incoming calls where the caller hears nothing on head units that lose the microphone with in-band ringing (e.g. Ford SYNC 3 with its own ringtone). Needs Android 14+ (older phones are left alone); not used together with bt_sco. Applied at startup. Default: false.",
+          "advanced": true
+        },
         "bt_poweroff": {
           "typ": "boolean",
           "description": "Powers off the Bluetooth adapter after the handshake. Intended for use only in specific configurations.",

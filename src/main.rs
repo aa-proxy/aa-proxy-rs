@@ -840,6 +840,16 @@ async fn tokio_main(
         cfg.bt_connect_max_delay_secs as u64,
         std::sync::atomic::Ordering::Relaxed,
     );
+    if cfg.bt_hfp_guard && cfg.bt_sco {
+        warn!(
+            "{} bt_hfp_guard is not used together with bt_sco (calls go through aa-proxy-rs)",
+            NAME
+        );
+    }
+    aa_proxy_rs::hfp_guard::ENABLED.store(
+        cfg.bt_hfp_guard && !cfg.bt_sco,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     aa_proxy_rs::bluetooth::BT_SCO_HSP_RESPONDER.store(
         cfg.bt_sco && cfg.bt_sco_hsp_responder,
         std::sync::atomic::Ordering::Relaxed,
