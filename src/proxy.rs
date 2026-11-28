@@ -51,10 +51,6 @@ const NAME: &str = "<i><bright-black> proxy: </>";
 // async contexts needs some extra restrictions
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-// Bounded below the transfer-stall timeout (config.timeout_secs, default 10s) so a
-// missed/late notification can't outlast the stall detector, and above the observed
-// ~2-3s gadget-switch duration so the common case never actually waits this long.
-const USB_ACCESSORY_READY_TIMEOUT: Duration = Duration::from_secs(8);
 pub const BUFFER_LEN: usize = 16 * 1024;
 const TCP_CLIENT_TIMEOUT: Duration = Duration::new(30, 0);
 const COMP_APP_TCP_PORT: u16 = 9999;
@@ -892,10 +888,14 @@ pub async fn io_loop(
             // switch completes means no bytes ever reach the real UDC, which
             // trips the stall-detection timeout above every single session.
             // Wait for the "switched" signal first, bounded so a failed/skipped
-            // gadget switch elsewhere can't hang this loop forever.
-            if timeout(USB_ACCESSORY_READY_TIMEOUT, usb_accessory_ready.notified())
-                .await
-                .is_err()
+            // gadget switch elsewhere can't hang this loop forever (8 s by default, below the
+            // transfer-stall timeout; longer with longer configured USB waits).
+            if timeout(
+                crate::usb_functionfs::accessory_ready_timeout(),
+                usb_accessory_ready.notified(),
+            )
+            .await
+            .is_err()
             {
                 warn!(
                     "{} ⏳ Timed out waiting for USB gadget accessory-switch signal; checking anyway",

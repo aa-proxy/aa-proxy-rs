@@ -615,6 +615,13 @@ pub struct AppConfig {
     pub usb_gadget_rearm_on_disconnect: bool,
     /// Cooldown after detaching USB gadgets during re-arm.
     pub usb_gadget_rearm_cooldown_ms: u64,
+    /// Legacy USB mode: how long to wait (seconds, 6-600) for the head unit's ACCESSORY_START
+    /// before retrying. Raise it for head units that ask the driver first (e.g. Ford SYNC 3).
+    /// Default: 6.
+    pub usb_gadget_accessory_start_wait_secs: u64,
+    /// How long to wait (seconds, 5-300) for the head unit to enable the accessory gadget after
+    /// the switch. Default: 5.
+    pub usb_gadget_enable_wait_secs: u64,
     pub quick_reconnect: bool,
     pub bt_poweroff: bool,
     pub connect: BluetoothAddressList,
@@ -1159,6 +1166,8 @@ impl Default for AppConfig {
             usb_gadget_require_accessory_start: false,
             usb_gadget_rearm_on_disconnect: false,
             usb_gadget_rearm_cooldown_ms: 1500,
+            usb_gadget_accessory_start_wait_secs: 6,
+            usb_gadget_enable_wait_secs: 5,
             quick_reconnect: false,
             bt_poweroff: false,
             connect: BluetoothAddressList::default(),
@@ -1517,6 +1526,9 @@ impl AppConfig {
         doc["usb_gadget_require_accessory_start"] = value(self.usb_gadget_require_accessory_start);
         doc["usb_gadget_rearm_on_disconnect"] = value(self.usb_gadget_rearm_on_disconnect);
         doc["usb_gadget_rearm_cooldown_ms"] = value(self.usb_gadget_rearm_cooldown_ms as i64);
+        doc["usb_gadget_accessory_start_wait_secs"] =
+            value(self.usb_gadget_accessory_start_wait_secs as i64);
+        doc["usb_gadget_enable_wait_secs"] = value(self.usb_gadget_enable_wait_secs as i64);
         doc["quick_reconnect"] = value(self.quick_reconnect);
         doc["bt_poweroff"] = value(self.bt_poweroff);
         doc["connect"] = value(self.connect.to_string());

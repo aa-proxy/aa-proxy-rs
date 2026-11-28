@@ -338,6 +338,17 @@
           "requires": "usb_gadget_rearm_on_disconnect",
           "advanced": true
         },
+        "usb_gadget_accessory_start_wait_secs": {
+          "typ": "integer",
+          "description": "Legacy USB mode: how long to wait [seconds, 6-600] for the head unit's ACCESSORY_START before retrying. Raise it (e.g. 90) for head units that ask the driver first whether to start Android Auto, like Ford SYNC 3. Default: 6.",
+          "requires": "legacy",
+          "advanced": true
+        },
+        "usb_gadget_enable_wait_secs": {
+          "typ": "integer",
+          "description": "How long to wait [seconds, 5-300] for the head unit to enable the USB accessory after the switch. Raise it (e.g. 30) for slow head units. Default: 5.",
+          "advanced": true
+        },
         "protocol_version_override_enabled": {
           "typ": "boolean",
           "description": "Override early AA/WPP protocol/PDK version advertised to the phone. Useful for phone-side features gated by newer HU PDK versions. Default: false."

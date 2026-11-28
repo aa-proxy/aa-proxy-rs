@@ -912,6 +912,14 @@ async fn tokio_main(
             e
         })
         .ok();
+    aa_proxy_rs::usb_functionfs::ACCESSORY_START_WAIT_SECS.store(
+        cfg.usb_gadget_accessory_start_wait_secs,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    aa_proxy_rs::usb_functionfs::ENABLE_WAIT_SECS.store(
+        cfg.usb_gadget_enable_wait_secs,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut usb = None;
     if !cfg.dhu {
         usb = Some(FfsGadget::new(
@@ -1322,6 +1330,15 @@ async fn tokio_main(
             )
             .await
             {
+                if aa_proxy_rs::usb_functionfs::long_accessory_waits() {
+                    // io_loop may wait minutes for usb_accessory_ready: wake it, it finds no
+                    // session, drops the phone connection and sends the one restart for this
+                    // iteration. Wait for that restart here, so it cannot land in (and tear
+                    // down) the NEXT iteration's session.
+                    usb_accessory_ready.notify_one();
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(20), need_restart.recv()).await;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 continue;
             }
