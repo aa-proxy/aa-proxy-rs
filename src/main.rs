@@ -920,6 +920,10 @@ async fn tokio_main(
         cfg.usb_gadget_enable_wait_secs,
         std::sync::atomic::Ordering::Relaxed,
     );
+    aa_proxy_rs::ffs_io::WRITE_TRANSFER_BYTES.store(
+        cfg.usb_gadget_write_transfer_bytes,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut usb = None;
     if !cfg.dhu {
         usb = Some(FfsGadget::new(

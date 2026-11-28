@@ -622,6 +622,10 @@ pub struct AppConfig {
     /// How long to wait (seconds, 5-300) for the head unit to enable the accessory gadget after
     /// the switch. Default: 5.
     pub usb_gadget_enable_wait_secs: u64,
+    /// USB transfer size in bytes for writes to the head unit (video). 0 = one max packet
+    /// (512 B) per transfer; larger values (e.g. 16384) need fewer transfers but may not work
+    /// with every USB device controller. Default: 0.
+    pub usb_gadget_write_transfer_bytes: usize,
     pub quick_reconnect: bool,
     pub bt_poweroff: bool,
     pub connect: BluetoothAddressList,
@@ -1168,6 +1172,7 @@ impl Default for AppConfig {
             usb_gadget_rearm_cooldown_ms: 1500,
             usb_gadget_accessory_start_wait_secs: 6,
             usb_gadget_enable_wait_secs: 5,
+            usb_gadget_write_transfer_bytes: 0,
             quick_reconnect: false,
             bt_poweroff: false,
             connect: BluetoothAddressList::default(),
@@ -1529,6 +1534,7 @@ impl AppConfig {
         doc["usb_gadget_accessory_start_wait_secs"] =
             value(self.usb_gadget_accessory_start_wait_secs as i64);
         doc["usb_gadget_enable_wait_secs"] = value(self.usb_gadget_enable_wait_secs as i64);
+        doc["usb_gadget_write_transfer_bytes"] = value(self.usb_gadget_write_transfer_bytes as i64);
         doc["quick_reconnect"] = value(self.quick_reconnect);
         doc["bt_poweroff"] = value(self.bt_poweroff);
         doc["connect"] = value(self.connect.to_string());

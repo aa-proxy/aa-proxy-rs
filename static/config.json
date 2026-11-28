@@ -349,6 +349,11 @@
           "description": "How long to wait [seconds, 5-300] for the head unit to enable the USB accessory after the switch. Raise it (e.g. 30) for slow head units. Default: 5.",
           "advanced": true
         },
+        "usb_gadget_write_transfer_bytes": {
+          "typ": "integer",
+          "description": "USB transfer size [bytes] for writes to the head unit (video). 0 = one USB packet (512 B) per transfer. Larger values (e.g. 16384) need fewer transfers and less CPU, but may not work with every USB controller, so test it on your board. Default: 0.",
+          "advanced": true
+        },
         "protocol_version_override_enabled": {
           "typ": "boolean",
           "description": "Override early AA/WPP protocol/PDK version advertised to the phone. Useful for phone-side features gated by newer HU PDK versions. Default: false."
