@@ -8159,24 +8159,38 @@ impl Bluetooth {
                 profile_connected.store(false, Ordering::Relaxed);
             }));
         } else {
-            // attempt graceful shutdown of the RFCOMM stream before disconnect
-            let _ = stream.shutdown().await;
-            // let some phones that have problems with handshake time to
-            // finish all bluetooth frames before disconnect
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            // handshake complete, now disconnect the device so it should
-            // connect to real HU for calls
-            let device = self.adapter.device(bluer::Address(*address))?;
-            let _ = device.disconnect().await;
-            //
-            // --- UNREGISTER HSP ---
-            //
-            if !self.dongle_mode {
-                Self::unregister_hsp(hsp_handle.take()).await;
-            }
-            if bt_poweroff {
-                let _ = self.adapter.set_powered(false).await;
-            }
+            // The Bluetooth wrap-up runs in the background. The phone is on the hotspot already (its
+            // TCP session is up: tcp_start above), and the USB side toward the car starts only when
+            // this function returns. The phone's disconnect alone took ~2.4 s on the test unit, all of
+            // it in front of the car. Same steps, same order: RFCOMM close, disconnect, HSP unregister,
+            // power-off.
+            let adapter = self.adapter.clone();
+            let addr = bluer::Address(*address);
+            let hsp = if !self.dongle_mode {
+                hsp_handle.take()
+            } else {
+                None
+            };
+            tokio::spawn(async move {
+                // attempt graceful shutdown of the RFCOMM stream before disconnect
+                let _ = stream.shutdown().await;
+                // let some phones that have problems with handshake time to
+                // finish all bluetooth frames before disconnect
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                // handshake complete, now disconnect the device so it should
+                // connect to real HU for calls
+                if let Ok(device) = adapter.device(addr) {
+                    let _ = device.disconnect().await;
+                }
+                //
+                // --- UNREGISTER HSP ---
+                //
+                Self::unregister_hsp(hsp).await;
+                if bt_poweroff {
+                    let _ = adapter.set_powered(false).await;
+                }
+                info!("{} 🚀 Bluetooth wrap-up done (in the background)", NAME);
+            });
         }
 
         info!("{} 🚀 Bluetooth launch sequence completed", NAME);
