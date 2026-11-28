@@ -803,7 +803,7 @@ fn handle_ep0_event(event: Event) -> bool {
             if (request_type & USB_TYPE_MASK) == USB_TYPE_VENDOR {
                 match request {
                     AOA_GET_PROTOCOL => {
-                        debug!("{} received AOA GET_PROTOCOL", NAME);
+                        info!("{} 🔌 car asked AOA GET_PROTOCOL (answering 2)", NAME);
                         let _ = req.send(&[0x02, 0x00]);
                     }
                     _ => {
@@ -823,17 +823,18 @@ fn handle_ep0_event(event: Event) -> bool {
             let ctrl_req = req.ctrl_req();
             let request_type = ctrl_req.request_type;
             let request = ctrl_req.request;
-            let value = ctrl_req.value;
             let length = ctrl_req.length;
 
             if (request_type & USB_TYPE_MASK) == USB_TYPE_VENDOR {
                 match request {
                     AOA_SEND_STRING => {
+                        // The string's index is wIndex (this logged wValue, which is always 0)
+                        let index = ctrl_req.index;
                         if let Ok(data) = req.recv_all() {
-                            debug!(
-                                "{} received AOA string index {value}: {}",
+                            info!(
+                                "{} 🔌 car AOA string {index}: {}",
                                 NAME,
-                                String::from_utf8_lossy(&data)
+                                String::from_utf8_lossy(&data).trim_end_matches('\0')
                             );
                         }
                     }
@@ -857,7 +858,8 @@ fn handle_ep0_event(event: Event) -> bool {
         }
 
         other => {
-            debug!("{} ep0 event: {other:?}", NAME);
+            // Bind/Enable/Disable/Suspend/Resume are a handful per session and say what the car did
+            info!("{} 🔌 ep0 event: {other:?}", NAME);
         }
     }
 
