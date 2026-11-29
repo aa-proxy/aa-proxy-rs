@@ -403,6 +403,28 @@ This log can be useful for troubleshooting and diagnosing issues.
 
 You can easily download the log file via the [embedded web interface](#embedded-web-interface).
 
+### Head units that ask the driver first (e.g. Ford SYNC 3)
+Some head units, like the Ford SYNC 3, show a prompt such as "Enable Android Auto?" when the USB
+device is connected and start Android Auto only after the driver answers it. With the default settings
+aa-proxy-rs gives up waiting after a few seconds, while the prompt is still on the screen, and the
+connection never comes up. The log then shows the `MTP stage failed` / `did not enable the accessory
+gadget` warnings, and the `🔌 car AOA string` lines show what the car sent so far.
+
+For such a head unit, enable `legacy` mode and raise the USB waits (in `config.toml` or in the web
+interface, advanced options):
+```toml
+legacy = true
+usb_gadget_accessory_start_wait_secs = 90  # time to answer the prompt (default 6)
+usb_gadget_enable_wait_secs = 30           # default 5
+```
+Only use longer waits when your head unit needs them: they also make aa-proxy-rs wait that long before
+it retries when something goes wrong on the USB side.
+
+`usb_gadget_write_transfer_bytes` (default `0` = one 512-byte USB packet per transfer) can be set to e.g.
+`16384` to send the video to the head unit in larger USB transfers, which needs fewer transfers and less
+CPU. Not every USB device controller handles that well, so test it on your board, and go back to `0` if
+the connection becomes unstable.
+
 ## Connecting to Desktop Head Unit (DHU)
 
 You can test and use **aa-proxy-rs** with Google's **Desktop Head Unit (DHU)** in two ways:
