@@ -425,6 +425,24 @@ it retries when something goes wrong on the USB side.
 CPU. Not every USB device controller handles that well, so test it on your board, and go back to `0` if
 the connection becomes unstable.
 
+### Incoming calls: the caller hears nothing (e.g. Ford SYNC 3)
+Some head units lose the microphone on incoming calls when the phone plays its ringtone over the car
+("in-band ringing"): you can answer and hear the caller, but the caller hears nothing, while outgoing
+calls work. This is seen on Ford SYNC 3 set to its own ringtone. The car's "Use Phone Ringtone" setting
+avoids it but is reset at every drive, and recent Android versions no longer have the developer option
+that turned in-band ringing off.
+
+Android turns in-band ringing off while more than one hands-free device is connected. With
+```toml
+bt_hfp_guard = true
+```
+aa-proxy-rs stays connected to the phone during the Android Auto session as a second, silent
+hands-free device. It tells the phone (Android 14+) that it must never take calls, never be the active
+device and never get in-band ringing, so calls stay on the car and the phone stops ringing in-band.
+The log shows `connected as a silent second hands-free unit` when it works; a phone that refuses this
+(older Android) is left alone. The phone lists aa-proxy-rs as a connected device during the session.
+It is not used together with `bt_sco` (which routes the calls through aa-proxy-rs) or `bt_poweroff`.
+
 ## Connecting to Desktop Head Unit (DHU)
 
 You can test and use **aa-proxy-rs** with Google's **Desktop Head Unit (DHU)** in two ways:
