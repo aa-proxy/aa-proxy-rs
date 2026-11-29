@@ -74,8 +74,27 @@ This project is currently tested and built for the following boards that support
 - [Radxa Zero 3W](https://radxa.com/products/zeros/zero3w/)
 - [MilkV DuoS](https://milkv.io/duo-s)
 - Orange Pi Zero 2W
+- Carlinkit U2AC "AutoKit" (custom mainline Linux firmware, see [below](#carlinkit-u2ac-autokit))
 
 More details: https://aa-proxy.github.io/docs/supported-hardware
+
+### Carlinkit U2AC "AutoKit"
+The Carlinkit U2AC is a cheap wireless CarPlay/Android Auto dongle: NXP i.MX6ULL (single Cortex-A7),
+128 MB RAM, 16 MB SPI NOR and a Broadcom BCM4358 for 5 GHz Wi-Fi and Bluetooth. Its stock firmware
+can't run aa-proxy-rs, so [carlinkit-u2ac-mainline](https://github.com/milouk/carlinkit-u2ac-mainline)
+replaces it with mainline Linux 7.2 and a small BusyBox system around aa-proxy-rs (static armv7 musl
+build). The vendor's signed U-Boot is left as it is.
+
+To get it working:
+1. Root the stock firmware (ludwig-v's custom firmware) and back up the whole flash. An SPI clip is the
+   safety net if a kernel write gets interrupted.
+2. Build the kernel and rootfs with the repo's Docker build, stage the kernel for your unit (the key
+   comes from the unit's own uuid) and flash both, following the repo's runbook.
+3. Pair your phone with the dongle's Bluetooth name.
+
+The firmware sets aa-proxy-rs up for head units like the Ford SYNC 3 (legacy USB mode, the longer USB
+waits, the hands-free guard). Tested daily with a Ford SYNC 3 and a Pixel 9 on Android 17. There's no SD
+card image, it's for people comfortable with flashing.
 
 > [!NOTE]
 > **Raspberry Pi 3 B+ is _not_ supported** due to the lack of USB OTG support.
