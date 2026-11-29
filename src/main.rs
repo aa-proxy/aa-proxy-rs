@@ -922,18 +922,6 @@ async fn tokio_main(
             e
         })
         .ok();
-    aa_proxy_rs::usb_functionfs::ACCESSORY_START_WAIT_SECS.store(
-        cfg.usb_gadget_accessory_start_wait_secs,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    aa_proxy_rs::usb_functionfs::ENABLE_WAIT_SECS.store(
-        cfg.usb_gadget_enable_wait_secs,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    aa_proxy_rs::ffs_io::WRITE_TRANSFER_BYTES.store(
-        cfg.usb_gadget_write_transfer_bytes,
-        std::sync::atomic::Ordering::Relaxed,
-    );
     let mut usb = None;
     if !cfg.dhu {
         usb = Some(FfsGadget::new(
@@ -1641,6 +1629,21 @@ fn main() -> Result<()> {
     let tcp_phone_connection_seq_cloned = tcp_phone_connection_seq.clone();
     #[cfg(feature = "wasm-scripting")]
     let wasm_hooks_dir = config.wasm_hooks_dir.clone();
+    // The USB waits and the write transfer size, before tokio_main and io_loop start: both runtimes
+    // start together, and io_loop can compute its accessory-switch timeout right away (direct TCP
+    // mode waits for the HU first), which must already see the configured waits.
+    aa_proxy_rs::usb_functionfs::ACCESSORY_START_WAIT_SECS.store(
+        config.usb_gadget_accessory_start_wait_secs,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    aa_proxy_rs::usb_functionfs::ENABLE_WAIT_SECS.store(
+        config.usb_gadget_enable_wait_secs,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    aa_proxy_rs::ffs_io::WRITE_TRANSFER_BYTES.store(
+        config.usb_gadget_write_transfer_bytes,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let config = Arc::new(RwLock::new(config));
     let config_json = Arc::new(RwLock::new(config_json));
     let config_cloned = config.clone();
