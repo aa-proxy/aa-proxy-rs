@@ -74,6 +74,7 @@ This project is currently tested and built for the following boards that support
 - [Radxa Zero 3W](https://radxa.com/products/zeros/zero3w/)
 - [MilkV DuoS](https://milkv.io/duo-s)
 - Orange Pi Zero 2W
+- Carlinkit U2AC "AutoKit" (community mainline Linux firmware, see [details](https://aa-proxy.github.io/docs/supported-hardware#carlinkit-u2ac-autokit))
 
 More details: https://aa-proxy.github.io/docs/supported-hardware
 
