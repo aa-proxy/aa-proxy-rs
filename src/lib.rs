@@ -45,6 +45,7 @@ pub mod sdr_snapshot;
 pub mod sdr_ui;
 pub mod sdr_ui_preview;
 pub mod ssl;
+#[cfg(feature = "openssl-backend")]
 pub mod ssl_openssl;
 pub mod ssl_rustls;
 pub mod usb_functionfs;

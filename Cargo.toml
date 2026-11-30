@@ -12,7 +12,11 @@ repository = 'https://github.com/manio/aa-proxy-rs'
 default-run = "aa-proxy-rs"
 
 [features]
-default = ["wasm-scripting", "io-uring"]
+default = ["wasm-scripting", "io-uring", "openssl-backend"]
+# Legacy openssl TLS backend (src/ssl_openssl.rs), for head units that only
+# offer suites rustls cannot negotiate (e.g. TLS_RSA_WITH_AES_128_CBC_SHA).
+# On by default. Build without it to drop the openssl dependency (rustls only).
+openssl-backend = ["dep:openssl"]
 # NOTE: the real HU-via-USB-gadget path (src/usb_functionfs.rs) currently
 # only works in builds *without* this feature — see the module docs there.
 # With `io-uring` active, only DHU/TCP head-unit-emulator mode works;
@@ -49,7 +53,7 @@ netif = "0.1.6"
 rustls = { version = "0.23" }
 # Legacy TLS backend for head units rustls cannot negotiate (e.g. 0x002F).
 # No "vendored" feature: link the OpenSSL already provided by the target sysroot.
-openssl = { version = "0.10" }
+openssl = { version = "0.10", optional = true }
 rustls-pki-types = "1"
 nusb = { version = "0.2.3", features = ["tokio"] }
 thiserror = "2.0.12"

@@ -22,17 +22,19 @@ A change that is small and works well on one setup can break another one. Keep t
 
 ## Building and checking
 
-- Default cargo features are `wasm-scripting` and `io-uring`. Check every change in both
-  configurations:
+- Default cargo features are `wasm-scripting`, `io-uring` and `openssl-backend`. Check every
+  change in these configurations:
   ```sh
   cargo check --tests
-  cargo check --no-default-features   # like the armv6 builds
+  cargo check --no-default-features --features openssl-backend   # like the armv6 builds
+  cargo check --no-default-features                              # rustls only, no OpenSSL
   ```
 - Code that depends on the IO backend exists twice: `src/io_tokio.rs` and `src/io_uring.rs`, and
   so do the TCP stream types (`tokio::net::TcpStream` and `tokio_uring::net::TcpStream`). Fix
   both backends, and let helpers take a trait (e.g. `impl AsRawFd`) instead of one concrete type.
-- OpenSSL is linked from the system (no `vendored` feature), so building needs the OpenSSL
-  development files.
+- OpenSSL is linked from the system (no `vendored` feature), so building with the
+  `openssl-backend` feature needs the OpenSSL development files. Code that uses the `openssl`
+  crate stays behind `#[cfg(feature = "openssl-backend")]`.
 - Before committing: `cargo fmt` (enforced by the pre-commit hook installed by `./setup-dev.sh`)
   and `cargo test --lib`.
 
