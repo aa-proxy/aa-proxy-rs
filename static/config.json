@@ -409,7 +409,7 @@
         },
         "tls_backend": {
           "typ": "string",
-          "description": "TLS backend used for MITM: \"rustls\" (default) or \"openssl\". rustls suits modern head units. Use \"openssl\" for legacy head units that only offer cipher suites rustls does not implement, such as TLS_RSA_WITH_AES_128_CBC_SHA (0x002F)."
+          "description": "TLS backend used for MITM: \"rustls\" (default) or \"openssl\". rustls suits modern head units. Use \"openssl\" for legacy head units that only offer cipher suites rustls does not implement, such as TLS_RSA_WITH_AES_128_CBC_SHA (0x002F). \"openssl\" needs a binary built with the openssl-backend cargo feature (on by default). Without it, rustls is used."
         },
         "media_dump_base_port": {
           "typ": "integer",

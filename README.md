@@ -585,6 +585,8 @@ If you'd like to build the SD card images yourself, head over to our Buildroot r
 
 There you’ll find all the necessary tools and instructions to generate custom images tailored to your hardware or specific needs.
 
+aa-proxy-rs has two TLS backends for MITM mode. rustls is always built. OpenSSL comes with the `openssl-backend` cargo feature, which is on by default and is only used with `tls_backend = "openssl"` (legacy head units). To build without OpenSSL, leave that feature out, e.g. `cargo build --release --no-default-features --features wasm-scripting`. Such a binary needs no OpenSSL libraries or development files, and `tls_backend = "openssl"` falls back to rustls with a warning in the log. On a static build with vendored OpenSSL this makes the binary about 3 MB smaller.
+
 ## Stand-alone Usage
 
 While the aa-proxy-rs binary is typically used as part of the prebuilt system image, it can also be run manually:

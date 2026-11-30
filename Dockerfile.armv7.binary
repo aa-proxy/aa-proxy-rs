@@ -15,7 +15,7 @@ ARG VENDORED_OPENSSL=true
 # (FunctionFS) head-unit path refuses to start (see src/usb_functionfs.rs).
 # Keep wasm-scripting.
 # Override with e.g. --build-arg CARGO_FEATURE_FLAGS="" to build the Cargo.toml defaults.
-ARG CARGO_FEATURE_FLAGS="--no-default-features --features wasm-scripting"
+ARG CARGO_FEATURE_FLAGS="--no-default-features --features wasm-scripting,openssl-backend"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
@@ -37,7 +37,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 # The repo Cargo.toml/Cargo.lock stay untouched. Disable with --build-arg VENDORED_OPENSSL=false.
 # Needs to be repeated after "COPY . ." which brings back the original Cargo.toml.
 RUN if [ "${VENDORED_OPENSSL}" = "true" ]; then \
-        sed -i 's|^openssl = { version = "0.10" }|openssl = { version = "0.10", features = ["vendored"] }|' Cargo.toml && \
+        sed -i 's|^openssl = { version = "0.10", optional = true }|openssl = { version = "0.10", optional = true, features = ["vendored"] }|' Cargo.toml && \
         grep -q '^openssl = .*"vendored"' Cargo.toml; \
     fi
 COPY src/protos ./src/protos
@@ -61,7 +61,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 COPY . .
 
 RUN if [ "${VENDORED_OPENSSL}" = "true" ]; then \
-        sed -i 's|^openssl = { version = "0.10" }|openssl = { version = "0.10", features = ["vendored"] }|' Cargo.toml && \
+        sed -i 's|^openssl = { version = "0.10", optional = true }|openssl = { version = "0.10", optional = true, features = ["vendored"] }|' Cargo.toml && \
         grep -q '^openssl = .*"vendored"' Cargo.toml; \
     fi
 

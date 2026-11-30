@@ -707,6 +707,8 @@ pub struct AppConfig {
     /// TLS backend used for MITM: "rustls" (default) or "openssl".
     /// rustls suits modern head units. Use "openssl" for legacy head units that
     /// only offer suites rustls does not implement, e.g. TLS_RSA_WITH_AES_128_CBC_SHA.
+    /// "openssl" needs a build with the `openssl-backend` cargo feature (on by
+    /// default). Without it, rustls is used and a warning is logged at startup.
     pub tls_backend: String,
     pub dpi: u16,
     pub audio_max_unacked: u8,
