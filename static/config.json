@@ -359,6 +359,33 @@
           "description": "USB transfer size [bytes] for writes to the head unit (video). 0 = one USB packet (512 B) per transfer. Larger values (e.g. 16384) need fewer transfers and less CPU, but may not work with every USB controller, so test it on your board. Default: 0.",
           "advanced": true
         },
+        "usb_gadget_serial": {
+          "typ": "string",
+          "description": "USB serial number presented to the head unit. Empty: the board's serial. Head units based on Android Automotive (e.g. Volvo/Polestar with Google built-in) remember the \"start Android Auto\" choice per USB device (serial + vendor id + product id): set your phone's USB serial (and in legacy mode its vendor/product id) to make them start Android Auto by itself. Applies after a restart of aa-proxy-rs.",
+          "advanced": true
+        },
+        "usb_gadget_manufacturer": {
+          "typ": "string",
+          "description": "USB manufacturer string presented to the head unit, e.g. Google. Empty: aa-proxy. Applies after a restart of aa-proxy-rs.",
+          "advanced": true
+        },
+        "usb_gadget_product": {
+          "typ": "string",
+          "description": "USB product string presented to the head unit, e.g. your phone's model. Empty: aa-proxy (board model). Applies after a restart of aa-proxy-rs.",
+          "advanced": true
+        },
+        "usb_gadget_mtp_vendor_id": {
+          "typ": "string",
+          "description": "Legacy USB mode: vendor id (4 hex digits) of the MTP stage, e.g. 18d1 (Google) or 04e8 (Samsung), as your phone shows it on USB. Empty: 18d1. Applies after a restart of aa-proxy-rs.",
+          "requires": "legacy",
+          "advanced": true
+        },
+        "usb_gadget_mtp_product_id": {
+          "typ": "string",
+          "description": "Legacy USB mode: product id (4 hex digits) of the MTP stage, as your phone shows it on USB (e.g. 4ee7 for a Pixel with USB debugging, 4ee1 without). Empty: 4ee1. Applies after a restart of aa-proxy-rs.",
+          "requires": "legacy",
+          "advanced": true
+        },
         "protocol_version_override_enabled": {
           "typ": "boolean",
           "description": "Override early AA/WPP protocol/PDK version advertised to the phone. Useful for phone-side features gated by newer HU PDK versions. Default: false."
