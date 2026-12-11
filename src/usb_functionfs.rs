@@ -257,6 +257,9 @@ pub struct FfsGadget {
     manufacturer: String,
     product: String,
     serial: String,
+    // VID/PID of the legacy MTP stage gadget.
+    mtp_vendor_id: u16,
+    mtp_product_id: u16,
     // MTP GetDeviceInfo "device version" string — same value as the old
     // umtprd.conf.in's FIRMWARE_VER (build date + git rev), not a USB
     // bcdDevice.
@@ -292,11 +295,38 @@ impl FfsGadget {
     /// naming, same VID/PID, same bcdDevice for the MTP-stage gadget) —
     /// this is proven, hardware-tested identity, not something to
     /// reinvent.
-    pub fn new(legacy: bool, udc_name: Option<String>, usb_stick: Option<String>) -> Self {
+    ///
+    /// `identity` overrides parts of that identity (see [`UsbGadgetIdentity`]); the fields it
+    /// leaves unset keep the values above.
+    pub fn new(
+        legacy: bool,
+        udc_name: Option<String>,
+        usb_stick: Option<String>,
+        identity: &UsbGadgetIdentity,
+    ) -> Self {
         let model = device_info::get_sbc_model()
             .map(|m| format!(" ({m})"))
             .unwrap_or_default();
-        let serial = read_serial_number().unwrap_or_else(|_| "0123456".to_string());
+        let manufacturer = identity
+            .manufacturer
+            .clone()
+            .unwrap_or_else(|| "aa-proxy".to_string());
+        let product = identity
+            .product
+            .clone()
+            .unwrap_or_else(|| format!("aa-proxy{model}"));
+        let serial = identity
+            .serial
+            .clone()
+            .unwrap_or_else(|| read_serial_number().unwrap_or_else(|_| "0123456".to_string()));
+        let mtp_vendor_id = identity.mtp_vendor_id.unwrap_or(MTP_STAGE_VID);
+        let mtp_product_id = identity.mtp_product_id.unwrap_or(MTP_STAGE_PID);
+        if !identity.is_default() {
+            info!(
+                "{} 🔌 USB identity from the config: manufacturer={manufacturer:?} product={product:?} serial={serial:?}, MTP stage vid={mtp_vendor_id:04x} pid={mtp_product_id:04x}",
+                NAME
+            );
+        }
         let firmware_version = format!(
             "{}, git: {}-{}",
             env!("BUILD_DATE"),
@@ -306,9 +336,11 @@ impl FfsGadget {
         Self {
             legacy,
             udc_name,
-            manufacturer: "aa-proxy".to_string(),
-            product: format!("aa-proxy{model}"),
+            manufacturer,
+            product,
             serial,
+            mtp_vendor_id,
+            mtp_product_id,
             firmware_version,
             usb_stick: usb_stick.map(PathBuf::from),
             active: None,
@@ -553,7 +585,7 @@ impl FfsGadget {
 
         let mut gadget = Gadget::new(
             Class::INTERFACE_SPECIFIC,
-            Id::new(MTP_STAGE_VID, MTP_STAGE_PID),
+            Id::new(self.mtp_vendor_id, self.mtp_product_id),
             Strings::new(&self.manufacturer, &self.product, &self.serial),
         )
         .with_config(Config::new("config").with_function(handle));
@@ -823,6 +855,46 @@ fn currently_mounted_at(path: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
+/// Optional overrides of the USB identity the gadget presents to the head unit, from the
+/// `usb_gadget_*` identity options. `None` keeps the default of that field.
+///
+/// Head units based on Android Automotive remember the "start Android Auto" choice per USB
+/// device (serial number + vendor id + product id), so presenting the phone's identity can make
+/// such a head unit start Android Auto by itself, as it does for the phone on a cable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsbGadgetIdentity {
+    pub serial: Option<String>,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+    /// Legacy mode only: the vendor id of the MTP stage gadget.
+    pub mtp_vendor_id: Option<u16>,
+    /// Legacy mode only: the product id of the MTP stage gadget.
+    pub mtp_product_id: Option<u16>,
+}
+
+impl UsbGadgetIdentity {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Parses a USB vendor/product id given as up to 4 hex digits, with or without `0x` (e.g.
+/// `4ee7`, `0x18D1`). Empty means "not set".
+pub fn parse_usb_id(value: &str) -> Result<Option<u16>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    if hex.is_empty() || hex.len() > 4 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(anyhow!("{value:?} is not a 16-bit hex USB id (e.g. 4ee7)"));
+    }
+    Ok(Some(u16::from_str_radix(hex, 16)?))
+}
+
 /// Same file `main.rs::get_serial_number()` reads; duplicated here (rather
 /// than reused) because that one lives in the binary crate and isn't
 /// visible from library modules like this one.
@@ -916,6 +988,19 @@ fn handle_ep0_event(event: Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_usb_id_accepts_hex_with_or_without_prefix() {
+        assert_eq!(parse_usb_id("").unwrap(), None);
+        assert_eq!(parse_usb_id("  ").unwrap(), None);
+        assert_eq!(parse_usb_id("4ee7").unwrap(), Some(0x4ee7));
+        assert_eq!(parse_usb_id("0x18D1").unwrap(), Some(0x18d1));
+        assert_eq!(parse_usb_id(" 0X04e8 ").unwrap(), Some(0x04e8));
+        assert!(parse_usb_id("0x").is_err());
+        assert!(parse_usb_id("12345").is_err());
+        assert!(parse_usb_id("zzzz").is_err());
+        assert!(parse_usb_id("+4ee").is_err());
+    }
 
     #[test]
     fn accessory_ready_timeout_follows_configured_waits() {
