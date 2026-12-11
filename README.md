@@ -444,6 +444,34 @@ The log shows `connected as a silent second hands-free unit` when it works; a ph
 (older Android) is left alone. The phone lists aa-proxy-rs as a connected device during the session.
 It is not used together with `bt_sco` (which routes the calls through aa-proxy-rs) or `bt_poweroff`.
 
+### Android Auto doesn't start by itself (Android Automotive head units, e.g. Volvo)
+Head units based on Android Automotive (cars with "Google built-in", e.g. Volvo, Polestar) remember the
+"start Android Auto" choice per USB device, identified by its serial number, vendor id and product id.
+They start Android Auto by itself for your phone on a cable, but not for aa-proxy-rs, which presents
+its own identity: the car shows its home screen until you tap the Android Auto icon, and the log shows
+`MTP stage failed` / `did not enable the accessory gadget` until then.
+
+aa-proxy-rs can present your phone's USB identity instead (in `config.toml` or in the web interface,
+advanced options):
+```toml
+legacy = true
+usb_gadget_serial = "<your phone's USB serial>"
+usb_gadget_manufacturer = "Google"
+usb_gadget_product = "<your phone's model, as it reports it on USB>"
+usb_gadget_mtp_vendor_id = "18d1"   # legacy mode only
+usb_gadget_mtp_product_id = "4ee7"  # legacy mode only
+```
+Take the values from your phone connected to a computer the same way as to the car (e.g. with or
+without USB debugging): `adb devices` shows the serial, `lsusb -v` the ids (`idVendor`, `idProduct`)
+and the strings (`iManufacturer`, `iProduct`, `iSerial`). The ids above are a Pixel with USB debugging
+on; without it, a Pixel uses `4ee1`.
+
+Empty options keep the default identity (`aa-proxy`, the board's serial, `18d1:4ee1`). The vendor and
+product id only change the MTP stage of `legacy` mode; the accessory stage always uses the standard
+Android Auto ids. The options apply after a restart of aa-proxy-rs. Reported to work on a 2024 Volvo
+S60 with a Pixel; which of the values the car really needs is not known yet, the serial number is the
+most likely one.
+
 ## Connecting to Desktop Head Unit (DHU)
 
 You can test and use **aa-proxy-rs** with Google's **Desktop Head Unit (DHU)** in two ways:
