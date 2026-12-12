@@ -1043,6 +1043,10 @@ pub struct AppConfig {
     pub wasm_script_skip_video_packets: bool,
     /// Legacy preserves existing guest behavior. Same-size allows only same-channel, same-header, same-length replacement; no drop or injection. Observe-only rejects all mutations.
     pub wasm_script_packet_effect_policy: String,
+    /// Opt-in automatic local PCM source for any MITM AA transport; incompatible with SCO bridges.
+    pub wasm_audio_source_auto: bool,
+    /// Allow a genuine HU media focus request after the phone explicitly releases focus.
+    pub wasm_audio_source_request_focus: bool,
 
     #[serde(skip)]
     pub action_requested: Option<Action>,
@@ -1392,6 +1396,8 @@ impl Default for AppConfig {
             wasm_script_quarantine_on_error: false,
             wasm_script_skip_video_packets: false,
             wasm_script_packet_effect_policy: "legacy".into(),
+            wasm_audio_source_auto: false,
+            wasm_audio_source_request_focus: false,
             runtime_mitm_failed: false,
         }
     }
@@ -1499,6 +1505,14 @@ pub fn wasm_script_limits_config_section() -> ConfigValues {
         values: Some(vec!["legacy".into(), "same-size".into(), "observe-only".into()]), advanced: true, ..Default::default()
     });
 
+    values.insert("wasm_audio_source_auto".into(), ConfigValue {
+        typ: "boolean".into(), description: "Automatic local PCM source on any MITM AA transport after phone media STOP with fresh real HU speed and genuine media focus. Both SCO bridges must be disabled; reconnect after changes.".into(),
+        ..Default::default()
+    });
+    values.insert("wasm_audio_source_request_focus".into(), ConfigValue {
+        typ: "boolean".into(), description: "Allow automatic PCM source to request real media focus only after phone RELEASE and HU response. Never fabricate focus.".into(),
+        ..Default::default()
+    });
     ConfigValues {
         title: "🦾 WASM HOOKS".to_string(),
         values,
@@ -1827,6 +1841,8 @@ impl AppConfig {
         doc["wasm_script_skip_video_packets"] = value(self.wasm_script_skip_video_packets);
         doc["wasm_script_packet_effect_policy"] =
             value(self.wasm_script_packet_effect_policy.clone());
+        doc["wasm_audio_source_auto"] = value(self.wasm_audio_source_auto);
+        doc["wasm_audio_source_request_focus"] = value(self.wasm_audio_source_request_focus);
 
         match fs::write(&config_file, doc.to_string()) {
             Ok(()) => {

@@ -96,6 +96,10 @@ use crate::packet_fragment::{
     PlainPayloadFragmentOptions, DEFAULT_FIRST_FRAGMENT_PAYLOAD_BYTES,
 };
 
+#[cfg(feature = "wasm-scripting")]
+#[path = "audio_source_test.rs"]
+pub(crate) mod audio_source_test;
+
 // module name for logging engine
 pub fn get_name(proxy_type: ProxyType) -> String {
     let proxy = match proxy_type {
@@ -1357,6 +1361,63 @@ async fn run_wasm_hooks(
     }
 
     Ok(None)
+}
+
+// Local source packets have no phone sender. Accept only a same-size PCM
+// replacement, preserve routing/PTS and ignore guest send/drop effects.
+#[cfg(feature = "wasm-scripting")]
+async fn local_audio_source_hooks(
+    pkt: &mut Packet,
+    ctx: &mut ModifyContext,
+    cfg: &AppConfig,
+    registry: Option<&ScriptRegistry>,
+    allow_pcm_replace: bool,
+) {
+    let Some(registry) = registry else {
+        return;
+    };
+    for script in registry.list_scripts() {
+        if script.engine.runtime_quarantined() {
+            continue;
+        }
+        let Ok(wasm_pkt) = to_wasm_packet(ScriptProxyType::HeadUnit, pkt) else {
+            continue;
+        };
+        let Ok((decision, effects)) = script
+            .engine
+            .modify_packet(
+                to_wasm_modify_context(ctx),
+                wasm_pkt,
+                to_wasm_cfg(cfg),
+                false,
+                cfg,
+            )
+            .await
+        else {
+            continue;
+        };
+        if !allow_pcm_replace
+            || !matches!(
+                cfg.wasm_script_packet_effect_policy.as_str(),
+                "legacy" | "same-size"
+            )
+            || !matches!(decision, Decision::Forward)
+            || !effects.packets.is_empty()
+        {
+            continue;
+        }
+        if let Some(r) = effects.replacement {
+            if r.channel == pkt.channel
+                && r.packet_flags == pkt.flags
+                && r.final_length == pkt.final_length
+                && r.message_id == 0
+                && r.payload.len() == pkt.payload.len()
+                && r.payload.get(..10) == pkt.payload.get(..10)
+            {
+                apply_wasm_packet(pkt, r);
+            }
+        }
+    }
 }
 
 fn choose_bt_sco_media_bridge_sink(
@@ -4718,14 +4779,67 @@ pub async fn proxy<D: IoDeviceTrait>(
     map_album_art_h264_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     map_album_art_h264_poll.tick().await;
 
+    #[cfg(feature = "wasm-scripting")]
+    let mut local_audio_source = if proxy_type == ProxyType::HeadUnit {
+        audio_source_test::Bench::new(&cfg)
+    } else {
+        None
+    };
+    let mut local_audio_tick = tokio::time::interval(Duration::from_millis(20));
+    local_audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    local_audio_tick.tick().await;
+    #[cfg(feature = "wasm-scripting")]
+    macro_rules! send_local_source {
+        ($packet:expr, $hooks:expr) => {{
+            let mut local_pkt = $packet;
+            let is_data = local_pkt.payload.get(..2) == Some(&[0u8, 0u8][..]);
+            if !is_data || $hooks {
+                local_audio_source_hooks(
+                    &mut local_pkt,
+                    &mut ctx,
+                    &cfg,
+                    script_registry.as_deref(),
+                    is_data && $hooks,
+                )
+                .await;
+            }
+            if let Some(source) = local_audio_source.as_mut() {
+                source.record(&mut local_pkt);
+            }
+            local_pkt
+                .encrypt_payload(&mut mem_buf, &mut ssl_conn)
+                .await?;
+            local_pkt.transmit(&mut device).await?;
+            bytes_written.fetch_add(HEADER_LENGTH + local_pkt.payload.len(), Ordering::Relaxed);
+        }};
+    }
+
     let mut ssl_trace_seq: u64 = 0;
     let mut ssl_trace_ring: VecDeque<String> = VecDeque::with_capacity(SSL_PACKET_TRACE_RING_CAP);
     let mut ssl_trace_media_throttle: HashMap<String, u128> = HashMap::new();
 
+    #[cfg(feature = "wasm-scripting")]
+    let local_audio_enabled = local_audio_source.is_some();
+    #[cfg(not(feature = "wasm-scripting"))]
+    let local_audio_enabled = false;
     loop {
         tokio::select! {
+        _ = local_audio_tick.tick(), if local_audio_enabled => {
+            #[cfg(feature = "wasm-scripting")]
+            if let Some((pkt, hooks)) = local_audio_source.as_mut().and_then(|s| s.tick_with_hooks(
+                matches!(cfg.wasm_script_packet_effect_policy.as_str(), "legacy" | "same-size")
+                && script_registry.as_deref().is_some_and(|r| r.list_scripts().iter().any(|s| !s.engine.runtime_quarantined()))
+            )) {
+                send_local_source!(pkt, hooks);
+            }
+        }
         // handling data from opposite device's thread, which needs to be transmitted
         Some(mut pkt) = rx.recv() => {
+            #[cfg(feature = "wasm-scripting")]
+            if let Some(source) = local_audio_source.as_mut() {
+                let (stop, _) = source.observe(&pkt, false);
+                if let Some(stop) = stop { send_local_source!(stop, false); }
+            }
             if proxy_type == ProxyType::HeadUnit {
                 maybe_emit_pending_injected_focus(proxy_type, &mut ctx, &cfg, &tx)?;
             }
@@ -5053,6 +5167,12 @@ pub async fn proxy<D: IoDeviceTrait>(
             );
             match pkt.decrypt_payload(&mut mem_buf, &mut ssl_conn).await {
                 Ok(_) => {
+                    #[cfg(feature = "wasm-scripting")]
+                    if let Some(source) = local_audio_source.as_mut() {
+                        let (stop, consume) = source.observe(&pkt, true);
+                        if let Some(stop) = stop { send_local_source!(stop, false); }
+                        if consume { continue; }
+                    }
                     ssl_trace_record_packet(
                         proxy_type,
                         "dec<-endpoint",
