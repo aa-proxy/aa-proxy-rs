@@ -160,6 +160,7 @@ pub const DHU_MODEL: &str = "Desktop Head Unit";
 pub struct ModifyContext {
     #[cfg(feature = "wasm-scripting")]
     wasm_video_channels: HashSet<u8>,
+    raw_vehicle_session: Option<crate::vehicle_data::Session>,
     pub(crate) sensor_channel: Option<u8>,
     pub(crate) sensors: Option<Vec<Sensor>>,
     pub(crate) nav_channel: Option<u8>,
@@ -1202,6 +1203,7 @@ fn wasm_decision_to_packet_action(
 #[cfg(not(feature = "wasm-scripting"))]
 async fn run_wasm_hooks(
     _proxy_type: ProxyType,
+    _flow: PacketFlow,
     _pkt: &mut Packet,
     _ctx: &mut ModifyContext,
     _cfg: &AppConfig,
@@ -1213,6 +1215,7 @@ async fn run_wasm_hooks(
 #[cfg(feature = "wasm-scripting")]
 async fn run_wasm_hooks(
     proxy_type: ProxyType,
+    flow: PacketFlow,
     pkt: &mut Packet,
     ctx: &mut ModifyContext,
     cfg: &AppConfig,
@@ -1275,7 +1278,13 @@ async fn run_wasm_hooks(
 
         match script
             .engine
-            .modify_packet(wasm_ctx, wasm_pkt, wasm_cfg, cfg)
+            .modify_packet(
+                wasm_ctx,
+                wasm_pkt,
+                wasm_cfg,
+                proxy_type == ProxyType::HeadUnit && flow == PacketFlow::FromEndpoint,
+                cfg,
+            )
             .await
         {
             Ok((decision, effects)) => {
@@ -2267,6 +2276,15 @@ pub async fn pkt_modify_hook(
     script_registry: Option<Arc<ScriptRegistry>>,
     ws_event_tx: BroadcastSender<ServerEvent>,
 ) -> Result<PacketAction> {
+    // Before WASM and built-in SDR/sensor rewriting. HU reader path is authoritative.
+    if let Some(session) = ctx.raw_vehicle_session.as_ref() {
+        if let Some((topic, payload)) = session.observe(pkt, flow == PacketFlow::FromEndpoint) {
+            let _ = ws_event_tx.send(ServerEvent {
+                topic: topic.into(),
+                payload,
+            });
+        }
+    }
     // if for some reason we have too small packet, bail out
     if pkt.payload.len() < 2 {
         return Ok(PacketAction::Forward);
@@ -2282,7 +2300,7 @@ pub async fn pkt_modify_hook(
     }
 
     if let Some(action) =
-        run_wasm_hooks(proxy_type, pkt, ctx, cfg, script_registry.as_deref()).await?
+        run_wasm_hooks(proxy_type, flow, pkt, ctx, cfg, script_registry.as_deref()).await?
     {
         return Ok(action);
     }
@@ -4646,6 +4664,8 @@ pub async fn proxy<D: IoDeviceTrait>(
     let mut ctx = ModifyContext {
         #[cfg(feature = "wasm-scripting")]
         wasm_video_channels: HashSet::new(),
+        raw_vehicle_session: (proxy_type == ProxyType::HeadUnit)
+            .then(crate::vehicle_data::Session::start),
         sensor_channel: None,
         sensors: None,
         input_channel: None,
@@ -5159,6 +5179,7 @@ mod tests {
         ModifyContext {
             #[cfg(feature = "wasm-scripting")]
             wasm_video_channels: HashSet::new(),
+            raw_vehicle_session: None,
             sensor_channel: None,
             sensors: None,
             nav_channel: None,

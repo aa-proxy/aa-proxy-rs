@@ -63,10 +63,19 @@ interface host {
     get-config: func(name: string) -> option<string>;
 }
 
+// Live original HU capabilities and raw telemetry. No network calls.
+interface vehicle-data {
+    // Complete unmodified SDR protobuf body; excludes the two-byte message id.
+    get-sdr: func() -> option<list<u8>>;
+    // JSON snapshot; null samples are missing, ages are monotonic milliseconds.
+    get-state: func() -> string;
+}
+
 world packet-hook {
     use types.{modify-context, packet, config-view, custom-config-section, decision};
 
     import host;
+    import vehicle-data;
 
     export on-create: func();
     export on-destroy: func();

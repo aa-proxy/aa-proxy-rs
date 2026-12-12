@@ -59,3 +59,5 @@ pub mod wasm_config;
 #[cfg(feature = "wasm-scripting")]
 pub mod wasm_hooks_web;
 pub mod web;
+
+mod vehicle_data;

@@ -221,6 +221,7 @@ pub struct ScriptState {
     pub script_id: String,
     pub wasi_ctx: WasiCtx,
     pub resource_table: ResourceTable,
+    raw_hu_packet: bool,
 }
 
 impl ScriptState {
@@ -268,11 +269,13 @@ impl ScriptState {
             script_id,
             wasi_ctx: wasi_builder.build(),
             resource_table: ResourceTable::new(),
+            raw_hu_packet: false,
         }
     }
 
     fn reset_effects(&mut self) {
         self.effects = ScriptEffects::new(self.effects.script_parameters.clone());
+        self.raw_hu_packet = false;
     }
 }
 
@@ -363,6 +366,15 @@ impl host::Host for ScriptState {
             .script_parameters
             .wasm_config_store
             .get_raw(&self.script_id, &name)
+    }
+}
+
+impl bindings::aa::packet::vehicle_data::Host for ScriptState {
+    fn get_sdr(&mut self) -> Option<Vec<u8>> {
+        crate::vehicle_data::get_sdr()
+    }
+    fn get_state(&mut self) -> String {
+        crate::vehicle_data::get_state(self.raw_hu_packet)
     }
 }
 
@@ -555,6 +567,11 @@ impl WasmScriptEngine {
             |s| s,
         )?;
 
+        bindings::aa::packet::vehicle_data::add_to_linker::<ScriptState, HasSelf<ScriptState>>(
+            &mut linker,
+            |s| s,
+        )?;
+
         Ok(Self {
             engine,
             component,
@@ -686,6 +703,7 @@ impl WasmScriptEngine {
         ctx: WasmModifyContext,
         pkt: WasmPacket,
         cfg: ConfigView,
+        raw_hu_packet: bool,
         host_cfg: &AppConfig,
     ) -> Result<(Decision, ScriptEffects)> {
         let forward = || {
@@ -743,6 +761,7 @@ impl WasmScriptEngine {
         }
         Self::apply_store_limits(live, limits);
         live.store.data_mut().reset_effects();
+        live.store.data_mut().raw_hu_packet = raw_hu_packet;
         live.store.set_epoch_deadline(limits.packet_epoch_deadline);
         let started = std::time::Instant::now();
         let result = run_sync_wasm_call(|| {
