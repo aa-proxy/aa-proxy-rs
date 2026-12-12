@@ -291,7 +291,8 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/disconnect", post(disconnect_handler))
         .route("/aa-proxy-rs.webp", get(logo_handler));
     #[cfg(feature = "wasm-scripting")]
-    let router = wasm_hooks_web::routes(router);
+    let router = wasm_hooks_web::routes(router)
+        .route("/ws/app-services", get(crate::app_services::direct_ws));
     router.with_state(state)
 }
 
@@ -2476,21 +2477,26 @@ async fn update_config_entry(
                 .into_response();
         };
 
+        let pairing = crate::app_services::is_pairing_config(&entry.key);
         return match registry
             .update_custom_config_entry(&entry.key, entry.value.clone())
             .await
         {
             Ok(()) => {
-                info!(
-                    "{} WASM config entry updated: {} = {}",
-                    NAME, entry.key, entry.value
-                );
+                if pairing {
+                    info!("{} WASM pairing updated: {}", NAME, entry.key);
+                } else {
+                    info!(
+                        "{} WASM config entry updated: {} = {}",
+                        NAME, entry.key, entry.value
+                    );
+                }
                 (
                     StatusCode::OK,
                     Json(json!({
                         "status": "success",
                         "key": entry.key,
-                        "value": entry.value
+                        "value": if pairing { Value::String(String::new()) } else { entry.value }
                     })),
                 )
                     .into_response()
@@ -2644,7 +2650,11 @@ async fn apply_wasm_config_values_from_root(
             .await
             .map_err(|err| format!("failed to update {key}: {err}"))?;
 
-        info!("{} WASM config entry updated: {} = {}", NAME, key, value);
+        if crate::app_services::is_pairing_config(&key) {
+            info!("{} WASM pairing updated: {}", NAME, key);
+        } else {
+            info!("{} WASM config entry updated: {} = {}", NAME, key, value);
+        }
     }
 
     Ok(())

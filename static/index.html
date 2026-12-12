@@ -2201,7 +2201,9 @@
 
       async function saveConfig() {
         const out = {};
-        for (const id of CONFIG_IDS) out[id] = getValue(id);
+        for (const id of CONFIG_IDS) {
+          out[id] = getValue(id);
+        }
         try {
           const res = await fetch("/config", {
             method: "POST",
@@ -2212,6 +2214,13 @@
             const t = await res.text();
             showSnackbar("Save failed: " + t, "error");
             return;
+          }
+          // Pairing is write-only. Clear successfully submitted keys, without
+          // overwriting edits made while the normal save was in flight.
+          for (const id of CONFIG_IDS) {
+            if (!id.startsWith("wasm.") || !id.endsWith(".app-pairing-key")) continue;
+            const el = document.getElementById(id);
+            if (el && el.value === out[id]) el.value = "";
           }
           showSnackbar("Configuration saved.", "success");
         } catch (e) {

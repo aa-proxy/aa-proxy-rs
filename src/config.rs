@@ -753,6 +753,9 @@ pub struct AppConfig {
     /// Optional direct TCP address for Android Auto Head Unit Server on the MD/phone side.
     /// Empty keeps the normal USB/Bluetooth/Wi-Fi MD transport behavior.
     pub aa_server_tcp_addr: String,
+    /// Opt-in reverse app services for DHU direct TCP lab sessions.
+    #[serde(default)]
+    pub app_services_direct_tcp_enabled: bool,
     pub ev: bool,
     pub odometer: bool,
     pub tire_pressure: bool,
@@ -1266,6 +1269,7 @@ impl Default for AppConfig {
             wired: None,
             dhu: false,
             aa_server_tcp_addr: String::new(),
+            app_services_direct_tcp_enabled: false,
             ev: false,
             odometer: false,
             tire_pressure: false,
@@ -1685,6 +1689,7 @@ impl AppConfig {
         doc["wired"] = value(self.wired.as_ref().map_or(String::new(), |w| w.to_string()));
         doc["dhu"] = value(self.dhu);
         doc["aa_server_tcp_addr"] = value(self.aa_server_tcp_addr.to_string());
+        doc["app_services_direct_tcp_enabled"] = value(self.app_services_direct_tcp_enabled);
         doc["ev"] = value(self.ev);
         doc["odometer"] = value(self.odometer);
         doc["tire_pressure"] = value(self.tire_pressure);

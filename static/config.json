@@ -1025,6 +1025,10 @@
           "typ": "boolean",
           "description": "Use a Google Android Auto Desktop Head Unit emulator instead of a real HU (listens on TCP 5277). For usage without a real SBC."
         },
+        "app_services_direct_tcp_enabled": {
+          "typ": "boolean",
+          "description": "Opt-in reverse app services for DHU direct TCP in developer mode. The MD TCP host must forward the app service port to the phone/emulator. Manual authenticated WebSocket does not require this setting."
+        },
         "aa_server_tcp_addr": {
           "typ": "string",
           "description": "Optional direct TCP address for the Android Auto Head Unit Server on the phone/MD side, e.g. `127.0.0.1:5278` or `192.168.1.9:5279`. Leave empty to keep the normal USB/Bluetooth/Wi-Fi MD transport. When set, aa-proxy-rs skips the Bluetooth/Wi-Fi AA handshake and opens this TCP connection only after the HU/DHU side is ready. Also don't forget to run `socat TCP-LISTEN:5279,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:5278`."

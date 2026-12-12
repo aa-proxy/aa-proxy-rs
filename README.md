@@ -725,6 +725,32 @@ success: `GET /wasm-hooks` reports `name`, `size`, `loaded` and `error` for
 each file. The engine must be running for these routes to accept requests.
 Only upload hooks you trust: they execute with the configured hook limits.
 
+### App pairing for WASM hooks
+
+Hooks that register an app service expose **App Pairing** inside their own
+**Configuration → WASM: <hook name>** card, alongside the hook's custom
+settings. Hooks without an app service keep their existing layout and do
+not show pairing controls. The current WIT supports one reverse service
+per hook. Reload the dashboard after uploading or replacing a hook.
+
+The pairing field uses the ordinary `string` configuration type. Enter a
+long random key there and in the phone controller, then use the normal
+configuration **Save** button. Both a 64-character hexadecimal key (e.g. from
+`openssl rand -hex 32`, used as the raw 32-byte key) and a text passphrase (up
+to 1024 UTF-8 bytes, no control characters) are accepted; a short passphrase
+can be guessed, so prefer a generated key. An empty value keeps the current
+key; enter `revoke` and save to remove it. Keys are write-only and stored
+separately from `wasm-config.toml`, under `/etc/aa-proxy-rs/app-keys/`. The
+field is blank after a successful save and on reload. Use a trusted local
+admin connection.
+
+The app connects with a mutual HMAC-SHA256 handshake: the proxy connects to
+the phone (reverse TCP, port 24120-24151, during an Android Auto session in
+MITM mode) or the app opens the `/ws/app-services` WebSocket. HMAC
+authenticates the messages, it does not encrypt them. For DHU lab setups with
+`aa_server_tcp_addr`, the reverse connection additionally needs
+`app_services_direct_tcp_enabled`, `developer_mode` and `dhu`.
+
 ## Battery data from a WebSocket topic
 
 `battery` is a reserved input topic. Its payload is a JSON string containing

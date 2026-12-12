@@ -37,12 +37,13 @@ pub mod bindings {
     });
 }
 
-use self::bindings::aa::packet::host;
 use self::bindings::aa::packet::types::{
-    ConfigView, CustomConfigSection, Decision, ModifyContext as WasmModifyContext,
-    Packet as WasmPacket, ProxyType,
+    ConfigView, CustomConfigEntry, CustomConfigSection, Decision,
+    ModifyContext as WasmModifyContext, Packet as WasmPacket, ProxyType,
 };
+use self::bindings::aa::packet::{app_services, host};
 use self::bindings::PacketHook;
+use crate::app_services::Registration;
 
 pub fn start_wasm_engine(
     runtime: &mut Runtime,
@@ -247,6 +248,7 @@ pub struct ScriptState {
     pub script_id: String,
     pub wasi_ctx: WasiCtx,
     pub resource_table: ResourceTable,
+    app_registration: Arc<std::sync::Mutex<Option<Registration>>>,
     raw_hu_packet: bool,
     telemetry_topics: std::collections::HashSet<String>,
     in_telemetry_callback: bool,
@@ -258,6 +260,7 @@ impl ScriptState {
         script_id: String,
         limits: EffectiveScriptLimits,
         hooks_dir: &Path,
+        app_registration: Arc<std::sync::Mutex<Option<Registration>>>,
     ) -> Self {
         let mut wasi_builder = WasiCtxBuilder::new();
 
@@ -297,6 +300,7 @@ impl ScriptState {
             script_id,
             wasi_ctx: wasi_builder.build(),
             resource_table: ResourceTable::new(),
+            app_registration,
             raw_hu_packet: false,
             telemetry_topics: Default::default(),
             in_telemetry_callback: false,
@@ -396,10 +400,29 @@ impl host::Host for ScriptState {
     }
 
     fn get_config(&mut self, name: String) -> Option<String> {
+        if crate::app_services::reserved_config(&name) {
+            return None;
+        }
         self.effects
             .script_parameters
             .wasm_config_store
             .get_raw(&self.script_id, &name)
+    }
+}
+
+impl app_services::Host for ScriptState {
+    fn register_service(&mut self, port: u16, topic: String) -> bool {
+        let Some(registration) = Registration::new(port, topic) else {
+            return false;
+        };
+        let Ok(mut slot) = self.app_registration.lock() else {
+            return false;
+        };
+        if let Some(existing) = slot.as_ref() {
+            return existing == &registration;
+        }
+        *slot = Some(registration);
+        true
     }
 }
 
@@ -561,6 +584,7 @@ pub struct WasmScriptEngine {
     live: Mutex<Option<LiveScript>>,
     closed: AtomicBool,
     runtime_metrics: HookRuntime,
+    app_registration: Arc<std::sync::Mutex<Option<Registration>>>,
 }
 
 impl WasmScriptEngine {
@@ -581,6 +605,7 @@ impl WasmScriptEngine {
                     self.script_id.clone(),
                     limits,
                     &self.hooks_dir,
+                    self.app_registration.clone(),
                 ),
             );
 
@@ -629,6 +654,11 @@ impl WasmScriptEngine {
             |s| s,
         )?;
 
+        bindings::aa::packet::app_services::add_to_linker::<ScriptState, HasSelf<ScriptState>>(
+            &mut linker,
+            |s| s,
+        )?;
+
         bindings::aa::packet::vehicle_data::add_to_linker::<ScriptState, HasSelf<ScriptState>>(
             &mut linker,
             |s| s,
@@ -649,7 +679,15 @@ impl WasmScriptEngine {
             live: Mutex::new(None),
             closed: AtomicBool::new(false),
             runtime_metrics: HookRuntime::default(),
+            app_registration: Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    pub(crate) fn app_registration(&self) -> Option<Registration> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.app_registration.lock().ok()?.clone()
     }
 
     pub(crate) fn runtime_filtered(&self) {
@@ -707,12 +745,18 @@ impl WasmScriptEngine {
         live.store
             .set_epoch_deadline(limits.lifecycle_epoch_deadline);
 
-        let sections = run_sync_wasm_call(|| {
+        let mut sections = run_sync_wasm_call(|| {
             live.bindings
                 .call_custom_configs(&mut live.store)
                 .with_context(|| format!("[wasm] running custom-configs {}", self.path.display()))
         })?;
 
+        // This name is reserved for host-managed provisioning, not a guest setting.
+        for section in &mut sections {
+            section
+                .values
+                .retain(|entry| !crate::app_services::reserved_config(&entry.name));
+        }
         for section in &sections {
             for entry in &section.values {
                 let default_value = parse_config_value(&entry.typ, &entry.default_value);
@@ -730,13 +774,39 @@ impl WasmScriptEngine {
             }
         }
 
+        drop(live_guard);
+        if self.app_registration().is_some() {
+            let configured = crate::app_services::has_pairing_key(&self.script_id).await;
+            sections.push(CustomConfigSection {
+                title: format!("{} — App pairing", self.script_id),
+                values: vec![CustomConfigEntry {
+                    name: crate::app_services::PAIRING_FIELD.into(),
+                    typ: "string".into(),
+                    description: format!("{} Enter a custom pairing key or a 64-character hexadecimal key and use the normal configuration Save. Prefer a randomly generated long key; short passwords can be guessed. Maximum 1024 UTF-8 bytes. Use the same key in the Android controller. Leave blank to keep the existing key; enter revoke to remove it. Use a trusted local admin connection only.",
+                        if configured { "Pairing key configured." } else { "Not paired." }),
+                    default_value: String::new(),
+                    values: None,
+                }],
+            });
+        }
         Ok(sections)
     }
 
     pub async fn on_config_changed(&self, name: String, value: Value) -> Result<()> {
         let limits = self.effective_limits().await;
         let mut live_guard = self.live.lock().await;
-        let live = self.ensure_live(&mut live_guard, limits).await?;
+        let live = self
+            .ensure_live(&mut live_guard, limits)
+            .await
+            .map_err(|err| {
+                log::warn!(
+                    "[wasm] hook {} initialization error: {:#}",
+                    self.script_id,
+                    err
+                );
+                self.runtime_failure(limits.quarantine_on_error, "guest initialization failure");
+                err
+            })?;
 
         Self::apply_store_limits(live, limits);
         live.store.data_mut().reset_effects();
@@ -1157,29 +1227,7 @@ impl ScriptRegistry {
                 }
             };
 
-            for section in sections {
-                let mut values = IndexMap::new();
-
-                for entry in section.values {
-                    values.insert(
-                        wasm_config_key(&script_id, &entry.name),
-                        ConfigValue {
-                            typ: entry.typ,
-                            description: entry.description,
-                            values: entry.values,
-                            ..Default::default()
-                        },
-                    );
-                }
-
-                if !values.is_empty() {
-                    config_json.titles.push(ConfigValues {
-                        title: format!("WASM: {}", section.title),
-                        values,
-                        ..Default::default()
-                    });
-                }
-            }
+            append_script_config_sections(config_json, &script_id, sections);
         }
     }
 
@@ -1204,6 +1252,12 @@ impl ScriptRegistry {
             for section in sections {
                 for entry in section.values {
                     let full_key = wasm_config_key(&script_id, &entry.name);
+                    // Write-only field: never echo a pairing key, even if a stale
+                    // value happens to exist in the ordinary config store.
+                    if entry.name == crate::app_services::PAIRING_FIELD {
+                        obj.insert(full_key, Value::String(String::new()));
+                        continue;
+                    }
                     let value = script
                         .engine
                         .script_parameters
@@ -1229,6 +1283,23 @@ impl ScriptRegistry {
             .find(|script| script.engine.script_id() == script_id.as_str())
             .with_context(|| format!("unknown wasm script config namespace: {script_id}"))?;
 
+        if name == crate::app_services::PAIRING_FIELD {
+            let raw = value
+                .as_str()
+                .context("pairing value must be a string")?
+                .trim_matches(|c: char| c <= '\u{20}');
+            if raw.is_empty() {
+                return Ok(());
+            }
+            if script.engine.app_registration().is_none() {
+                script.engine.custom_configs().await?;
+            }
+            anyhow::ensure!(
+                script.engine.app_registration().is_some(),
+                "script has no registered app service"
+            );
+            return crate::app_services::update_pairing_key(script_id, raw.to_string()).await;
+        }
         script.engine.script_parameters.wasm_config_store.set_json(
             &script_id,
             &name,
@@ -1236,6 +1307,68 @@ impl ScriptRegistry {
         )?;
 
         script.engine.on_config_changed(name, value).await
+    }
+}
+
+/// A service-owning hook gets a single card with its guest settings and
+/// host-managed pairing controls. Non-service hooks keep their existing layout.
+/// Field keys stay identical for both config API versions and saved settings.
+fn append_script_config_sections(
+    config_json: &mut ConfigJson,
+    script_id: &str,
+    sections: Vec<CustomConfigSection>,
+) {
+    let pairing_key = wasm_config_key(script_id, crate::app_services::PAIRING_FIELD);
+    let mut guest_sections = Vec::new();
+    let mut pairing = None;
+
+    for section in sections {
+        let mut values = IndexMap::new();
+        for entry in section.values {
+            values.insert(
+                wasm_config_key(script_id, &entry.name),
+                ConfigValue {
+                    typ: entry.typ,
+                    description: entry.description,
+                    values: entry.values,
+                    ..Default::default()
+                },
+            );
+        }
+        // Only the reserved host-generated field can create the pairing pane.
+        // Its type and key are unchanged; it is never an ordinary guest setting.
+        if let Some(value) = values.shift_remove(&pairing_key) {
+            let mut pairing_values = IndexMap::new();
+            pairing_values.insert(pairing_key.clone(), value);
+            pairing = Some(ConfigValues {
+                title: "App Pairing".into(),
+                values: pairing_values,
+                ..Default::default()
+            });
+        }
+        if !values.is_empty() {
+            guest_sections.push(ConfigValues {
+                title: section.title,
+                values,
+                ..Default::default()
+            });
+        }
+    }
+
+    if let Some(pairing) = pairing {
+        // Keep all sections of the same hook together, including hooks with
+        // no guest-defined config. Never add a separate global pairing card.
+        guest_sections.push(pairing);
+        config_json.titles.push(ConfigValues {
+            title: format!("WASM: {script_id}"),
+            subsections: guest_sections,
+            ..Default::default()
+        });
+    } else {
+        for mut section in guest_sections {
+            section.title = format!("WASM: {}", section.title);
+            config_json.titles.push(section);
+        }
     }
 }
 
@@ -1324,5 +1457,95 @@ mod watcher_tests {
         ))
         .add_path(PathBuf::from("hooks/pending.upload"))
         .add_path(PathBuf::from("hooks/exlap.wasm")))));
+    }
+}
+
+#[cfg(test)]
+mod pairing_config_layout_tests {
+    use super::*;
+
+    fn section(title: &str, name: &str, typ: &str) -> CustomConfigSection {
+        CustomConfigSection {
+            title: title.into(),
+            values: vec![CustomConfigEntry {
+                name: name.into(),
+                typ: typ.into(),
+                description: "Test setting".into(),
+                default_value: String::new(),
+                values: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn pairing_is_nested_under_its_own_hook() {
+        let mut config = ConfigJson::default();
+        for id in ["virtualdrive", "other_app"] {
+            append_script_config_sections(
+                &mut config,
+                id,
+                vec![
+                    section("Engine", "volume", "integer"),
+                    section("Connection", "enabled", "boolean"),
+                    section(
+                        "Old pairing title",
+                        crate::app_services::PAIRING_FIELD,
+                        "string",
+                    ),
+                ],
+            );
+        }
+        assert_eq!(config.titles.len(), 2);
+        for (card, id) in config.titles.iter().zip(["virtualdrive", "other_app"]) {
+            assert_eq!(card.title, format!("WASM: {id}"));
+            assert!(card.values.is_empty());
+            assert_eq!(card.subsections.len(), 3);
+            assert_eq!(card.subsections[2].title, "App Pairing");
+            let key = wasm_config_key(id, crate::app_services::PAIRING_FIELD);
+            assert_eq!(card.subsections[2].values[&key].typ, "string");
+            assert!(card.subsections[0]
+                .values
+                .contains_key(&wasm_config_key(id, "volume")));
+        }
+        let ids = crate::web::render_config_ids(&config);
+        let html = crate::web::render_config_values(&config);
+        for id in ["virtualdrive", "other_app"] {
+            let key = wasm_config_key(id, crate::app_services::PAIRING_FIELD);
+            assert_eq!(ids.matches(key.as_str()).count(), 1);
+            assert_eq!(html.matches(format!("id=\"{key}\"").as_str()).count(), 1);
+            assert!(html.contains(format!(r#"<input type="text" id="{key}""#).as_str()));
+            assert!(!html.contains("Save pairing"));
+            assert!(config
+                .to_flat_config_data()
+                .titles
+                .iter()
+                .any(|s| s.values.contains_key(&key)));
+        }
+    }
+
+    #[test]
+    fn pairing_only_hook_has_own_card_and_other_hooks_are_unchanged() {
+        let mut config = ConfigJson::default();
+        append_script_config_sections(
+            &mut config,
+            "service_only",
+            vec![section(
+                "Old pairing title",
+                crate::app_services::PAIRING_FIELD,
+                "string",
+            )],
+        );
+        append_script_config_sections(
+            &mut config,
+            "plain_hook",
+            vec![section("Original title", "enabled", "boolean")],
+        );
+        append_script_config_sections(&mut config, "empty_hook", vec![]);
+        assert_eq!(config.titles.len(), 2);
+        assert_eq!(config.titles[0].title, "WASM: service_only");
+        assert_eq!(config.titles[0].subsections.len(), 1);
+        assert_eq!(config.titles[0].subsections[0].title, "App Pairing");
+        assert_eq!(config.titles[1].title, "WASM: Original title");
+        assert!(config.titles[1].subsections.is_empty());
     }
 }
