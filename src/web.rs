@@ -88,6 +88,7 @@ use toml_edit::{value, DocumentMut};
 const TEMPLATE: &str = include_str!("../static/index.html");
 const PICO_CSS: &str = include_str!("../static/pico.min.css");
 const STYLES_CSS: &str = include_str!("../static/styles.css");
+const CONSOLE_LOGS_JS: &str = include_str!("../static/console-logs.js");
 const DASHBOARD_PAGES_JS: &str = include_str!("../static/dashboard-pages.js");
 const OVERLAY_EDITOR_JS: &str = include_str!("../static/overlay-editor.js");
 const OVERLAY_DYNAMIC_JS: &str = include_str!("../static/overlay-dynamic.js");
@@ -206,6 +207,9 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/map-album-art-status", get(map_album_art_status_handler))
         .route("/download", get(download_handler))
+        .route("/logs", get(crate::log_web::snapshot))
+        .route("/logs/stream", get(crate::log_web::stream))
+        .route("/logs/export", get(crate::log_web::export))
         .route(
             "/crashes",
             get(crashes_list_handler).delete(crashes_clear_handler),
@@ -553,6 +557,7 @@ async fn index(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .replace("{PICO_CSS}", PICO_CSS)
         .replace("{STYLES_CSS}", STYLES_CSS)
         .replace("{DASHBOARD_PAGES_JS}", DASHBOARD_PAGES_JS)
+        .replace("{CONSOLE_LOGS_JS}", CONSOLE_LOGS_JS)
         .replace("{OVERLAY_EDITOR_JS}", OVERLAY_EDITOR_JS)
         .replace("{OVERLAY_DYNAMIC_JS}", OVERLAY_DYNAMIC_JS)
         .replace("{WASM_STORE_JS}", WASM_STORE_JS)
@@ -1008,7 +1013,7 @@ async fn reboot_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
 async fn crashes_list_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let cfg = state.config.read().await;
     let crash_dir = cfg.crash_dir.clone();
-    let enabled = cfg.crash_handler_enabled;
+    let enabled = crash::is_crash_handler_enabled();
     drop(cfg);
 
     match crash::list_crashes(&crash_dir) {
@@ -1159,6 +1164,18 @@ async fn download_handler(
         // Add the configured log file unless it's already been added (e.g., via glob match)
         if file_path.is_file() && added_paths.insert(file_path.clone()) {
             let _ = tar_builder.append_path_with_name(&file_path, file_path.file_name().unwrap());
+        }
+
+        // Include RAM history even when disk logging is disabled.
+        let logs = crate::log_buffer::export_text();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(logs.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        if let Err(err) =
+            tar_builder.append_data(&mut header, "aa-proxy-console.txt", logs.as_bytes())
+        {
+            warn!("[logs] failed to include RAM history: {}", err);
         }
 
         // Finalize the tar archive and retrieve the compressed byte buffer
@@ -2561,7 +2578,9 @@ async fn update_config_entry(
 
     match AppConfig::load(config_path) {
         Ok(new_cfg) => {
-            crash::set_crash_handler_enabled(new_cfg.crash_handler_enabled);
+            crash::set_crash_handler_enabled(
+                new_cfg.crash_handler_enabled && !crate::log_buffer::ram_only(),
+            );
             crash::set_crash_dir(new_cfg.crash_dir.clone());
             *cfg = new_cfg;
             info!(
@@ -2662,7 +2681,9 @@ async fn set_config(
     };
 
     {
-        crash::set_crash_handler_enabled(new_cfg.crash_handler_enabled);
+        crash::set_crash_handler_enabled(
+            new_cfg.crash_handler_enabled && !crate::log_buffer::ram_only(),
+        );
         crash::set_crash_dir(new_cfg.crash_dir.clone());
         let mut cfg = state.config.write().await;
         *cfg = new_cfg.clone();

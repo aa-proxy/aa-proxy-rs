@@ -30,8 +30,18 @@ pub fn install_panic_handler(initial_crash_dir: PathBuf, enabled: bool) {
 
     let previous_hook = panic::take_hook();
     panic::set_hook(Box::new(move |panic_info| {
-        write_panic_report(panic_info);
-        previous_hook(panic_info);
+        if crate::log_buffer::ram_only() {
+            crate::log_buffer::record_line(&format!(
+                "[ERROR] panic: {} at {:?}",
+                panic_payload_to_string(panic_info),
+                panic_info.location()
+            ));
+        } else {
+            write_panic_report(panic_info);
+        }
+        if crate::log_buffer::console_enabled() {
+            previous_hook(panic_info);
+        }
     }));
 }
 

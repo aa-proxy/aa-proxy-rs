@@ -648,6 +648,14 @@ pub struct AppConfig {
     pub bt_poweroff: bool,
     pub connect: BluetoothAddressList,
     pub logfile: PathBuf,
+    /// RAM-only process logging; disables the app log file and disk panic reports. Requires process restart. External init/syslog persistence is separate.
+    pub log_ram_only: bool,
+    /// Also print to process console. Disable if the system redirects stdout/stderr to persistent storage. Requires process restart.
+    pub log_console_enabled: bool,
+    /// RAM log text budget in KiB, 256–8192. Oldest entries evicted. Requires process restart.
+    pub log_buffer_kib: u32,
+    /// RAM log line count, 200–10000. Requires process restart.
+    pub log_buffer_entries: u32,
     /// Enable writing Rust panic reports to disk.
     pub crash_handler_enabled: bool,
     /// Directory where panic reports are written.
@@ -1207,6 +1215,10 @@ impl Default for AppConfig {
             bt_poweroff: false,
             connect: BluetoothAddressList::default(),
             logfile: "/var/log/aa-proxy-rs.log".into(),
+            log_ram_only: false,
+            log_console_enabled: true,
+            log_buffer_kib: 1024,
+            log_buffer_entries: 2000,
             crash_handler_enabled: true,
             crash_dir: DEFAULT_CRASH_DIR.into(),
             sdr_ui_override_enabled: true,
@@ -1582,6 +1594,10 @@ impl AppConfig {
         doc["bt_poweroff"] = value(self.bt_poweroff);
         doc["connect"] = value(self.connect.to_string());
         doc["logfile"] = value(self.logfile.display().to_string());
+        doc["log_ram_only"] = value(self.log_ram_only);
+        doc["log_console_enabled"] = value(self.log_console_enabled);
+        doc["log_buffer_kib"] = value(self.log_buffer_kib as i64);
+        doc["log_buffer_entries"] = value(self.log_buffer_entries as i64);
         doc["crash_handler_enabled"] = value(self.crash_handler_enabled);
         doc["crash_dir"] = value(self.crash_dir.display().to_string());
         doc["sdr_ui_override_enabled"] = value(self.sdr_ui_override_enabled);

@@ -27,6 +27,8 @@ pub mod io_tokio;
 #[cfg(feature = "io-uring")]
 pub mod io_uring;
 pub mod led;
+pub mod log_buffer;
+mod log_web;
 pub mod map_album_art;
 pub mod map_album_art_h264;
 pub mod media_tap;
