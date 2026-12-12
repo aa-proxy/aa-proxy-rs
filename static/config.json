@@ -941,6 +941,10 @@
           "typ": "string",
           "description": "Webserver bind address/port; empty = disabled"
         },
+        "log_ram_only": {"typ": "boolean", "description": "RAM-only process logging; disables the app log file and disk panic reports. Requires process restart. External init/syslog persistence is separate.", "advanced": true},
+        "log_console_enabled": {"typ": "boolean", "description": "Also print to process console. Disable if the system redirects stdout/stderr to persistent storage. Requires process restart.", "advanced": true},
+        "log_buffer_kib": {"typ": "integer", "description": "RAM log text budget in KiB, 256–8192. Oldest entries evicted. Requires process restart.", "advanced": true},
+        "log_buffer_entries": {"typ": "integer", "description": "RAM log line count, 200–10000. Requires process restart.", "advanced": true},
         "logfile": {
           "typ": "string",
           "description": "Log file path. By default it is saved to `/var/log` in `tmpfs`/memory. To save it to SD card (appended, not replaced), change it to e.g. `/data/aa-proxy-rs.log`."

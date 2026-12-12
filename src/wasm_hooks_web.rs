@@ -137,9 +137,8 @@ struct HookInfo {
     sha256: String,
 }
 
-async fn runtime_metrics(State(state):State<Arc<AppState>>)->Result<Json<serde_json::Value>,ApiError>{
-    let registry=registry(&state)?;
-    let entries:Vec<_>=registry.list_scripts().into_iter().filter(|s|s.engine.is_virtualdrive()).map(|s|serde_json::json!({"name":s.engine.script_id(),"runtime":s.engine.vd_metrics()})).collect();
+async fn runtime_metrics(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, ApiError> {
+    let entries: Vec<_> = registry(&state)?.list_scripts().into_iter().map(|s| serde_json::json!({"name":s.engine.script_id(), "runtime":s.engine.runtime_metrics()})).collect();
     Ok(Json(serde_json::json!(entries)))
 }
 
