@@ -71,11 +71,19 @@ interface vehicle-data {
     get-state: func() -> string;
 }
 
+// Read-only subscription to existing host telemetry topics. The callback is
+// ws-script-handler(topic, payload); its return value is ignored for events.
+interface ws-events {
+    subscribe: func(topic: string) -> bool;
+    unsubscribe: func(topic: string) -> bool;
+}
+
 world packet-hook {
     use types.{modify-context, packet, config-view, custom-config-section, decision};
 
     import host;
     import vehicle-data;
+    import ws-events;
 
     export on-create: func();
     export on-destroy: func();

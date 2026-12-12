@@ -49,6 +49,7 @@ pub fn start_wasm_engine(
     hook_dir: String,
     script_parameters: ScriptParameters,
 ) -> Result<Arc<ScriptRegistry>> {
+    let mut telemetry_rx = script_parameters.ws_event_tx.subscribe();
     let hook_dir = PathBuf::from(hook_dir);
     fs::create_dir_all(&hook_dir)
         .with_context(|| format!("[wasm] failed to create hooks dir {}", hook_dir.display()))?;
@@ -131,6 +132,31 @@ pub fn start_wasm_engine(
             registry.tick_all();
         })?;
 
+    // One consumer for all WASM subscriptions, independent of web sockets.
+    let telemetry_registry = script_registry.clone();
+    runtime.spawn(async move {
+        loop {
+            let ev = match telemetry_rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    log::warn!("[wasm] telemetry stream lagged; skipped {n} events");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if !is_telemetry_topic(&ev.topic) || ev.payload.len() > 65536 {
+                continue;
+            }
+            for script in telemetry_registry.list_scripts() {
+                if let Err(err) = script.engine.dispatch_telemetry(&ev).await {
+                    log::warn!(
+                        "[wasm] telemetry hook failed [{}]: {err:#}",
+                        script.path.display()
+                    );
+                }
+            }
+        }
+    });
     Ok(script_registry)
 }
 
@@ -222,6 +248,8 @@ pub struct ScriptState {
     pub wasi_ctx: WasiCtx,
     pub resource_table: ResourceTable,
     raw_hu_packet: bool,
+    telemetry_topics: std::collections::HashSet<String>,
+    in_telemetry_callback: bool,
 }
 
 impl ScriptState {
@@ -270,6 +298,8 @@ impl ScriptState {
             wasi_ctx: wasi_builder.build(),
             resource_table: ResourceTable::new(),
             raw_hu_packet: false,
+            telemetry_topics: Default::default(),
+            in_telemetry_callback: false,
         }
     }
 
@@ -313,6 +343,10 @@ impl host::Host for ScriptState {
     }
 
     fn send_ws_event(&mut self, topic: String, payload: String) -> bool {
+        // No telemetry feedback loops, including cycles across two topics.
+        if self.in_telemetry_callback && is_telemetry_topic(&topic) {
+            return false;
+        }
         match self
             .effects
             .script_parameters
@@ -375,6 +409,34 @@ impl bindings::aa::packet::vehicle_data::Host for ScriptState {
     }
     fn get_state(&mut self) -> String {
         crate::vehicle_data::get_state(self.raw_hu_packet)
+    }
+}
+
+/// Existing event bus topics, not an authority for vehicle control (the bus also
+/// accepts client events). Use vehicle-data/get-state for authoritative HU input.
+pub(crate) fn is_telemetry_topic(topic: &str) -> bool {
+    matches!(
+        topic,
+        "speed"
+            | "location"
+            | "odometer"
+            | "tpms"
+            | "battery"
+            | "vehicle_energy_forecast"
+            | "vehicle.raw"
+            | "vehicle.input"
+    )
+}
+impl bindings::aa::packet::ws_events::Host for ScriptState {
+    fn subscribe(&mut self, topic: String) -> bool {
+        if !is_telemetry_topic(&topic) {
+            return false;
+        }
+        self.telemetry_topics.insert(topic);
+        true
+    }
+    fn unsubscribe(&mut self, topic: String) -> bool {
+        self.telemetry_topics.remove(&topic)
     }
 }
 
@@ -568,6 +630,10 @@ impl WasmScriptEngine {
         )?;
 
         bindings::aa::packet::vehicle_data::add_to_linker::<ScriptState, HasSelf<ScriptState>>(
+            &mut linker,
+            |s| s,
+        )?;
+        bindings::aa::packet::ws_events::add_to_linker::<ScriptState, HasSelf<ScriptState>>(
             &mut linker,
             |s| s,
         )?;
@@ -846,6 +912,48 @@ impl WasmScriptEngine {
         })?;
 
         Ok((payload, live.store.data().effects.clone()))
+    }
+
+    async fn dispatch_telemetry(&self, ev: &ServerEvent) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) || self.runtime_quarantined() {
+            return Ok(());
+        }
+        let limits = self.effective_limits().await;
+        // A single bounded broadcast receiver; wait for the serialized Store
+        // instead of losing every notification emitted during packet handling.
+        // The broadcast receiver reports lag rather than growing an unbounded queue.
+        let mut guard = self.live.lock().await;
+        if self.closed.load(Ordering::Acquire) || self.runtime_quarantined() {
+            return Ok(());
+        }
+        let live = self.ensure_live(&mut guard, limits).await.map_err(|err| {
+            self.runtime_failure(
+                limits.quarantine_on_error,
+                "telemetry initialization failure",
+            );
+            err
+        })?;
+        if !live.store.data().telemetry_topics.contains(&ev.topic) {
+            return Ok(());
+        }
+        Self::apply_store_limits(live, limits);
+        live.store.data_mut().reset_effects();
+        live.store.data_mut().in_telemetry_callback = true;
+        live.store.set_epoch_deadline(limits.packet_epoch_deadline);
+        let result = run_sync_wasm_call(|| {
+            live.bindings
+                .call_ws_script_handler(&mut live.store, &ev.topic, &ev.payload)
+        });
+        live.store.data_mut().in_telemetry_callback = false;
+        // Never turn event return values into new bus events or packet actions.
+        live.store.data_mut().reset_effects();
+        result
+            .map(|_| ())
+            .context("telemetry callback")
+            .map_err(|err| {
+                self.runtime_failure(limits.quarantine_on_error, "telemetry callback trap");
+                err
+            })
     }
 
     pub async fn destroy(&self) -> Result<()> {

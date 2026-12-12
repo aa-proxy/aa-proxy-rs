@@ -2781,7 +2781,7 @@ async fn run_wasm_ws_hooks(
 ) -> Result<Option<String>> {
     // Battery is a reserved input topic. Only the process-wide collector
     // consumes it; per-client hooks must not republish it.
-    if topic == "battery" {
+    if crate::script_wasm::is_telemetry_topic(&topic) {
         return Ok(None);
     }
     let Some(registry) = state.script_registry.clone() else {
@@ -2854,7 +2854,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 };
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        info!("[ws] incoming ws message {}", &text);
+                        debug!("[ws] incoming message ({} bytes)", text.len());
                         match serde_json::from_str::<ClientWsMessage>(&text) {
                             Ok(ClientWsMessage::Subscribe { topic }) => {
                                 subscriptions.insert(topic.clone());
@@ -2925,40 +2925,23 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             event = ws_event_rx.recv() => {
                 match event {
                     Ok(ev) => {
-                        info!("Received event {}, payload {}", &ev.topic, &ev.payload);
+                        debug!("[ws] received event {}, {} bytes", &ev.topic, ev.payload.len());
                         if subscriptions.contains(&ev.topic) {
-                            match run_wasm_ws_hooks(ev.topic.clone(), ev.payload.clone(), state.clone()).await {
-                                Ok(Some(replacement)) => {
-                                    // wasm handled it: emit the replacement event
-                                    let _ = state.ws_event_tx.send(ServerEvent {
-                                        topic: ev.topic,
-                                        payload: replacement,
-                                    });
-                                }
-                                Ok(None) => {
-                                    // wasm did not handle it, forward original event
-                                    let msg = ServerWsMessage::Event {
-                                        topic: ev.topic,
-                                        payload: ev.payload,
-                                    };
-
-                                    if sender.send(Message::Text(serde_json::to_string(&msg).unwrap())).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(err) => {
-                                    log::warn!("wasm ws hook failed, forwarding original packet: {err:#}");
-
-                                    let msg = ServerWsMessage::Event {
-                                        topic: ev.topic,
-                                        payload: ev.payload,
-                                    };
-
-                                    if sender.send(Message::Text(serde_json::to_string(&msg).unwrap())).await.is_err() {
-                                        break;
-                                    }
+                            // Telemetry is dispatched once by the WASM host, not once
+                            // per connected dashboard. Legacy non-telemetry transforms
+                            // still work, but deliver their result directly (no echo loop).
+                            #[cfg_attr(not(feature = "wasm-scripting"), allow(unused_mut))]
+                            let mut payload = ev.payload;
+                            #[cfg(feature = "wasm-scripting")]
+                            if !crate::script_wasm::is_telemetry_topic(&ev.topic) {
+                                match run_wasm_ws_hooks(ev.topic.clone(), payload.clone(), state.clone()).await {
+                                    Ok(Some(replacement)) => payload = replacement,
+                                    Ok(None) => {},
+                                    Err(err) => log::warn!("wasm ws hook failed: {err:#}"),
                                 }
                             }
+                            let msg = ServerWsMessage::Event { topic: ev.topic, payload };
+                            if sender.send(Message::Text(serde_json::to_string(&msg).unwrap())).await.is_err() { break; }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
