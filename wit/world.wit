@@ -63,10 +63,36 @@ interface host {
     get-config: func(name: string) -> option<string>;
 }
 
+// Additive interface. Existing guests can continue importing only `host`.
+interface app-services {
+    // Port must be in the host-reserved range 24120..24151.
+    // Registers one reverse command service for this script instance.
+    // Host policy and a per-script pairing key must also allow it.
+    register-service: func(port: u16, topic: string) -> bool;
+}
+
+// Live original HU capabilities and raw telemetry. No network calls.
+interface vehicle-data {
+    // Complete unmodified SDR protobuf body; excludes the two-byte message id.
+    get-sdr: func() -> option<list<u8>>;
+    // JSON snapshot; null samples are missing, ages are monotonic milliseconds.
+    get-state: func() -> string;
+}
+
+// Read-only subscription to existing host telemetry topics. The callback is
+// ws-script-handler(topic, payload); its return value is ignored for events.
+interface ws-events {
+    subscribe: func(topic: string) -> bool;
+    unsubscribe: func(topic: string) -> bool;
+}
+
 world packet-hook {
     use types.{modify-context, packet, config-view, custom-config-section, decision};
 
     import host;
+    import app-services;
+    import vehicle-data;
+    import ws-events;
 
     export on-create: func();
     export on-destroy: func();

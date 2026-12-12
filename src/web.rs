@@ -2459,21 +2459,23 @@ async fn update_config_entry(
                 .into_response();
         };
 
+        let pairing = crate::app_services::is_pairing_config(&entry.key);
         return match registry
             .update_custom_config_entry(&entry.key, entry.value.clone())
             .await
         {
             Ok(()) => {
-                info!(
-                    "{} WASM config entry updated: {} = {}",
-                    NAME, entry.key, entry.value
-                );
+                if pairing {
+                    info!("{} WASM pairing updated: {}", NAME, entry.key);
+                } else {
+                    info!("{} WASM config entry updated: {} = {}", NAME, entry.key, entry.value);
+                }
                 (
                     StatusCode::OK,
                     Json(json!({
                         "status": "success",
                         "key": entry.key,
-                        "value": entry.value
+                        "value": if pairing { Value::String(String::new()) } else { entry.value }
                     })),
                 )
                     .into_response()
@@ -2625,7 +2627,11 @@ async fn apply_wasm_config_values_from_root(
             .await
             .map_err(|err| format!("failed to update {key}: {err}"))?;
 
-        info!("{} WASM config entry updated: {} = {}", NAME, key, value);
+        if crate::app_services::is_pairing_config(&key) {
+            info!("{} WASM pairing updated: {}", NAME, key);
+        } else {
+            info!("{} WASM config entry updated: {} = {}", NAME, key, value);
+        }
     }
 
     Ok(())
@@ -2760,7 +2766,7 @@ async fn run_wasm_ws_hooks(
 ) -> Result<Option<String>> {
     // Battery is a reserved input topic. Only the process-wide collector
     // consumes it; per-client hooks must not republish it.
-    if topic == "battery" {
+    if crate::script_wasm::is_telemetry_topic(&topic) {
         return Ok(None);
     }
     let Some(registry) = state.script_registry.clone() else {
@@ -2773,6 +2779,7 @@ async fn run_wasm_ws_hooks(
     }
 
     for script in loaded {
+        if !script.engine.vd_web_command_allowed(&topic,&payload){return Ok(Some("{\"error\":\"production command requires paired app or explicit trusted-LAN override\"}".into()));}
         match script
             .engine
             .ws_script_handler(topic.clone(), payload.clone())
@@ -2900,38 +2907,20 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     Ok(ev) => {
                         info!("Received event {}, payload {}", &ev.topic, &ev.payload);
                         if subscriptions.contains(&ev.topic) {
-                            match run_wasm_ws_hooks(ev.topic.clone(), ev.payload.clone(), state.clone()).await {
-                                Ok(Some(replacement)) => {
-                                    // wasm handled it: emit the replacement event
-                                    let _ = state.ws_event_tx.send(ServerEvent {
-                                        topic: ev.topic,
-                                        payload: replacement,
-                                    });
-                                }
-                                Ok(None) => {
-                                    // wasm did not handle it, forward original event
-                                    let msg = ServerWsMessage::Event {
-                                        topic: ev.topic,
-                                        payload: ev.payload,
-                                    };
-
-                                    if sender.send(Message::Text(serde_json::to_string(&msg).unwrap())).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(err) => {
-                                    log::warn!("wasm ws hook failed, forwarding original packet: {err:#}");
-
-                                    let msg = ServerWsMessage::Event {
-                                        topic: ev.topic,
-                                        payload: ev.payload,
-                                    };
-
-                                    if sender.send(Message::Text(serde_json::to_string(&msg).unwrap())).await.is_err() {
-                                        break;
-                                    }
+                            // Telemetry is dispatched once by the WASM host, not once
+                            // per connected dashboard. Legacy non-telemetry transforms
+                            // still work, but deliver their result directly (no echo loop).
+                            let mut payload = ev.payload;
+                            #[cfg(feature = "wasm-scripting")]
+                            if !crate::script_wasm::is_telemetry_topic(&ev.topic) {
+                                match run_wasm_ws_hooks(ev.topic.clone(), payload.clone(), state.clone()).await {
+                                    Ok(Some(replacement)) => payload = replacement,
+                                    Ok(None) => {},
+                                    Err(err) => log::warn!("wasm ws hook failed: {err:#}"),
                                 }
                             }
+                            let msg = ServerWsMessage::Event { topic: ev.topic, payload };
+                            if sender.send(Message::Text(serde_json::to_string(&msg).unwrap())).await.is_err() { break; }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {

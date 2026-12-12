@@ -1,4 +1,6 @@
 pub mod album_art_inject;
+#[cfg(feature = "wasm-scripting")]
+mod app_services;
 pub mod aoa;
 pub mod bluetooth;
 pub mod bt_helper;
@@ -56,3 +58,5 @@ pub mod wasm_config;
 #[cfg(feature = "wasm-scripting")]
 pub mod wasm_hooks_web;
 pub mod web;
+
+mod vehicle_data;

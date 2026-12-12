@@ -23,6 +23,7 @@ type ApiError = (StatusCode, String);
 pub fn routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
     router
         .route("/wasm-hooks", get(list))
+        .route("/wasm-hooks-runtime", get(runtime_metrics))
         .route("/wasm-hooks/:name", put(upload).delete(remove))
 }
 
@@ -134,6 +135,12 @@ struct HookInfo {
     error: Option<String>,
     // Content-addressable identifier for companion store version matching.
     sha256: String,
+}
+
+async fn runtime_metrics(State(state):State<Arc<AppState>>)->Result<Json<serde_json::Value>,ApiError>{
+    let registry=registry(&state)?;
+    let entries:Vec<_>=registry.list_scripts().into_iter().filter(|s|s.engine.is_virtualdrive()).map(|s|serde_json::json!({"name":s.engine.script_id(),"runtime":s.engine.vd_metrics()})).collect();
+    Ok(Json(serde_json::json!(entries)))
 }
 
 async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<HookInfo>>, ApiError> {

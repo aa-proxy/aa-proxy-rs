@@ -695,6 +695,23 @@ success: `GET /wasm-hooks` reports `name`, `size`, `loaded` and `error` for
 each file. The engine must be running for these routes to accept requests.
 Only upload hooks you trust: they execute with the configured hook limits.
 
+### App pairing for WASM hooks
+
+Hooks that register an app service expose **App Pairing** inside their own
+**Configuration → WASM: <hook name>** card, alongside the hook's custom
+settings. Hooks without an app service keep their existing layout and do
+not show pairing controls. The current WIT supports one reverse service
+per hook. Reload the dashboard after uploading or replacing a hook.
+
+The pairing field uses the ordinary `string` configuration type. Generate a
+64-character hexadecimal key outside the dashboard (`openssl rand -hex 32`),
+paste it into the field and the phone controller, then use the normal
+configuration **Save** button. An empty value keeps the current key; enter
+`revoke` and save to remove it. Existing keys and config field IDs are unchanged.
+Keys are write-only and stored separately from `wasm-config.toml`, under
+`/etc/aa-proxy-rs/app-keys/`. The field is blank after a successful save and on
+reload. Use a trusted local admin connection.
+
 ## Battery data from a WebSocket topic
 
 `battery` is a reserved input topic. Its payload is a JSON string containing

@@ -158,6 +158,11 @@ pub const DHU_MAKE: &str = "Google";
 pub const DHU_MODEL: &str = "Desktop Head Unit";
 
 pub struct ModifyContext {
+    #[cfg(feature = "wasm-scripting")]
+    vd_media_channel: Option<u8>,
+    #[cfg(feature = "wasm-scripting")]
+    vd_video_channels: HashSet<u8>,
+    raw_vehicle_session: Option<crate::vehicle_data::Session>,
     pub(crate) sensor_channel: Option<u8>,
     pub(crate) sensors: Option<Vec<Sensor>>,
     pub(crate) nav_channel: Option<u8>,
@@ -1188,6 +1193,7 @@ fn choose_bt_sco_microphone_source(
 #[cfg(not(feature = "wasm-scripting"))]
 async fn run_wasm_hooks(
     _proxy_type: ProxyType,
+    _flow: PacketFlow,
     _pkt: &mut Packet,
     _ctx: &mut ModifyContext,
     _cfg: &AppConfig,
@@ -1199,6 +1205,7 @@ async fn run_wasm_hooks(
 #[cfg(feature = "wasm-scripting")]
 async fn run_wasm_hooks(
     proxy_type: ProxyType,
+    flow: PacketFlow,
     pkt: &mut Packet,
     ctx: &mut ModifyContext,
     cfg: &AppConfig,
@@ -1213,7 +1220,29 @@ async fn run_wasm_hooks(
         return Ok(None);
     }
 
+    // Learn only from the original, complete HU discovery. Do not depend on tap config.
+    let id=if pkt.payload.len()>=2{u16::from_be_bytes([pkt.payload[0],pkt.payload[1]])}else{0};
+    if proxy_type==ProxyType::HeadUnit && pkt.channel==0 && loaded.iter().any(|x|x.engine.is_virtualdrive()) {
+        if (pkt.flags&3)!=3 || matches!(id,1|2|5|15|16|26){ctx.vd_media_channel=None;ctx.vd_video_channels.clear();}
+        if id==6 && flow==PacketFlow::FromEndpoint && (pkt.flags&3)==3 {
+            ctx.vd_media_channel=None;ctx.vd_video_channels.clear();
+            if pkt.payload.len()<=65536 {
+                if let Ok(sdr)=ServiceDiscoveryResponse::parse_from_bytes(&pkt.payload[2..]) {
+                    let mut media=Vec::new();
+                    for svc in &sdr.services {
+                        let Ok(ch)=u8::try_from(svc.id()) else{continue;};if ch==0{continue;}
+                        if is_video_media_sink(svc) && svc.media_sink_service.audio_configs.is_empty(){ctx.vd_video_channels.insert(ch);}
+                        if svc.media_sink_service.audio_type()==AUDIO_STREAM_MEDIA {media.push(ch);}
+                    }
+                    if media.len()==1{ctx.vd_media_channel=Some(media[0]);ctx.vd_video_channels.remove(&media[0]);}
+                }
+            }
+        }
+    }
     for script in loaded {
+        let vd=script.engine.is_virtualdrive();
+        if vd && (script.engine.vd_quarantined()||proxy_type!=ProxyType::HeadUnit||ctx.vd_video_channels.contains(&pkt.channel)) {script.engine.vd_filtered();continue;}
+        let media_data=vd&&ctx.vd_media_channel==Some(pkt.channel)&&flow==PacketFlow::ToEndpoint&&(pkt.flags&3)==3&&id==0;
         let wasm_ctx = to_wasm_modify_context(ctx);
         let wasm_pkt = to_wasm_packet(
             match proxy_type {
@@ -1226,10 +1255,16 @@ async fn run_wasm_hooks(
 
         match script
             .engine
-            .modify_packet(wasm_ctx, wasm_pkt, wasm_cfg)
+            .modify_packet(wasm_ctx, wasm_pkt, wasm_cfg, proxy_type == ProxyType::HeadUnit && flow == PacketFlow::FromEndpoint,cfg,media_data)
             .await
         {
             Ok((decision, effects)) => {
+                if vd {
+                    // Restrict this guest to same-size media PCM and verified pure key drops.
+                    let valid=effects.packets.is_empty()&&effects.replacement.as_ref().map_or(true,|r| media_data&&r.channel==pkt.channel&&r.packet_flags==pkt.flags&&r.final_length==pkt.final_length&&r.message_id==id&&r.payload.len()==pkt.payload.len()&&pkt.payload.len()>=10&&r.payload[..10]==pkt.payload[..10]);
+                    let drop_ok=!matches!(decision,Decision::Drop)||(flow==PacketFlow::FromEndpoint&&crate::vehicle_data::current_pure_media_key(pkt.channel));
+                    if !valid||!drop_ok{script.engine.vd_quarantine("invalid packet effects");continue;}
+                }
                 if let Some(replacement) = effects.replacement {
                     apply_wasm_packet(pkt, replacement);
                 }
@@ -2177,6 +2212,12 @@ pub async fn pkt_modify_hook(
     script_registry: Option<Arc<ScriptRegistry>>,
     ws_event_tx: BroadcastSender<ServerEvent>,
 ) -> Result<PacketAction> {
+    // Before WASM and built-in SDR/sensor rewriting. HU reader path is authoritative.
+    if let Some(session)=ctx.raw_vehicle_session.as_ref() {
+        if let Some((topic,payload))=session.observe(pkt,flow==PacketFlow::FromEndpoint) {
+            let _=ws_event_tx.send(ServerEvent{topic:topic.into(),payload});
+        }
+    }
     // if for some reason we have too small packet, bail out
     if pkt.payload.len() < 2 {
         return Ok(PacketAction::Forward);
@@ -2192,10 +2233,15 @@ pub async fn pkt_modify_hook(
     }
 
     if let Some(handled) =
-        run_wasm_hooks(proxy_type, pkt, ctx, cfg, script_registry.as_deref()).await?
+        run_wasm_hooks(proxy_type, flow, pkt, ctx, cfg, script_registry.as_deref()).await?
     {
         match handled {
-            true => return Ok(PacketAction::SendBack),
+            true => {
+                // Inbound pure media-key drops really must not be forwarded. Keep legacy
+                // SendBack semantics on other packets to avoid unrelated hook regressions.
+                if proxy_type==ProxyType::HeadUnit && flow==PacketFlow::FromEndpoint && crate::vehicle_data::current_pure_media_key(pkt.channel) {return Ok(PacketAction::Drop);}
+                return Ok(PacketAction::SendBack);
+            }
             false => {}
         }
     }
@@ -4557,6 +4603,11 @@ pub async fn proxy<D: IoDeviceTrait>(
 
     // main data processing/transfer loop
     let mut ctx = ModifyContext {
+        #[cfg(feature = "wasm-scripting")]
+        vd_media_channel: None,
+        #[cfg(feature = "wasm-scripting")]
+        vd_video_channels: HashSet::new(),
+        raw_vehicle_session: (proxy_type == ProxyType::HeadUnit).then(crate::vehicle_data::Session::start),
         sensor_channel: None,
         sensors: None,
         input_channel: None,
@@ -5068,6 +5119,11 @@ mod tests {
     fn test_ctx() -> ModifyContext {
         let (ev_tx, _) = mpsc::channel(1);
         ModifyContext {
+            #[cfg(feature = "wasm-scripting")]
+            vd_media_channel: None,
+            #[cfg(feature = "wasm-scripting")]
+            vd_video_channels: HashSet::new(),
+            raw_vehicle_session: None,
             sensor_channel: None,
             sensors: None,
             nav_channel: None,

@@ -751,6 +751,8 @@ pub async fn io_loop(
         let mut usb_used = false;
         // CancellationToken for tcp_bridge tasks spawned for this session
         let mut bridge_cancel: Option<CancellationToken> = None;
+        #[cfg(feature = "wasm-scripting")]
+        let mut app_phone_ip: Option<IpAddr> = None;
 
         let aa_server_tcp_addr = config.aa_server_tcp_addr.trim().to_string();
         let aa_server_tcp_enabled = !aa_server_tcp_addr.is_empty();
@@ -798,6 +800,8 @@ pub async fn io_loop(
                         md_tcp = Some(s);
                         client_mac = mac_from_ipv4(ip).await.unwrap_or(None);
                         bridge_cancel = Some(cancel);
+                        #[cfg(feature = "wasm-scripting")]
+                        { app_phone_ip = Some(ip.ip()); }
                         let seq = tcp_phone_connection_seq.fetch_add(1, Ordering::Relaxed) + 1;
                         info!(
                             "{} 🧪 bt-wireless-proxy car-wifi-mitm: PHONE TCP accepted on MD listener; commit barrier seq={}",
@@ -832,6 +836,8 @@ pub async fn io_loop(
                 client_mac = mac_from_ipv4(ip).await.unwrap_or(None);
                 usb_connected.store(false, Ordering::Relaxed);
                 bridge_cancel = Some(cancel);
+                        #[cfg(feature = "wasm-scripting")]
+                        { app_phone_ip = Some(ip.ip()); }
                 let seq = tcp_phone_connection_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 info!(
                     "{} 🧪 bt-wireless-proxy car-wifi-mitm: PHONE TCP accepted on MD listener; commit barrier seq={}",
@@ -944,6 +950,20 @@ pub async fn io_loop(
             }
         }
 
+        // Independent app-services only on an actual inbound wireless phone session.
+        // The drop guard also cancels when this io_loop is aborted.
+        #[cfg(feature = "wasm-scripting")]
+        let app_cancel = CancellationToken::new();
+        #[cfg(feature = "wasm-scripting")]
+        let _app_guard = app_cancel.clone().drop_guard();
+        #[cfg(feature = "wasm-scripting")]
+        if config.mitm && !config.runtime_mitm_failed && bridge_cancel.is_some() {
+            if let (Some(registry), Some(ip)) = (script_registry.clone(), app_phone_ip) {
+                if !ip.is_loopback() {
+                    tokio::spawn(crate::app_services::run(registry, ip, app_cancel.clone()));
+                }
+            }
+        }
         info!("{} ♾️ Starting to proxy data between HU and MD...", NAME);
         let started = Instant::now();
 
@@ -1158,6 +1178,8 @@ pub async fn io_loop(
             }
         }
 
+        #[cfg(feature = "wasm-scripting")]
+        app_cancel.cancel();
         // Cancel all tcp_bridge tasks spawned for this session before cleanup
         if let Some(cancel) = bridge_cancel.take() {
             cancel.cancel();
