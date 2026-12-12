@@ -1030,6 +1030,16 @@ pub struct AppConfig {
     pub wasm_script_packet_epoch_deadline: u64,
     /// Epoch deadline used for lifecycle/config/websocket calls. Epochs are incremented every 10 ms.
     pub wasm_script_lifecycle_epoch_deadline: u64,
+    /// Maximum wait for a busy packet Store; 0 = legacy wait without timeout. A missed stateful packet quarantines that hook when quarantine is enabled. Default: 0.
+    pub wasm_script_lock_wait_ms: u64,
+    /// Optional elapsed packet-call budget after guest execution, excluding cold initialization. 0 = disabled. Epoch deadlines are the actual guest execution limit.
+    pub wasm_script_packet_budget_ms: u64,
+    /// Quarantine a hook on a guest trap, busy timeout or exceeded packet budget until reload. Other hooks and native AA forwarding continue.
+    pub wasm_script_quarantine_on_error: bool,
+    /// Skip video data packets for all hooks on discovered video-only channels. Leave off if a hook needs video. Control packets remain visible.
+    pub wasm_script_skip_video_packets: bool,
+    /// Legacy preserves existing guest behavior. Same-size allows only same-channel, same-header, same-length replacement; no drop or injection. Observe-only rejects all mutations.
+    pub wasm_script_packet_effect_policy: String,
 
     #[serde(skip)]
     pub action_requested: Option<Action>,
@@ -1373,6 +1383,11 @@ impl Default for AppConfig {
             wasm_script_table_elements_limit: 512,
             wasm_script_packet_epoch_deadline: 100,
             wasm_script_lifecycle_epoch_deadline: 1000,
+            wasm_script_lock_wait_ms: 0,
+            wasm_script_packet_budget_ms: 0,
+            wasm_script_quarantine_on_error: false,
+            wasm_script_skip_video_packets: false,
+            wasm_script_packet_effect_policy: "legacy".into(),
             runtime_mitm_failed: false,
         }
     }
@@ -1458,6 +1473,27 @@ pub fn wasm_script_limits_config_section() -> ConfigValues {
             ..Default::default()
         },
     );
+
+    values.insert("wasm_script_lock_wait_ms".into(), ConfigValue {
+        typ: "integer".into(), description: "Maximum wait for a busy packet Store; 0 = legacy wait without timeout. A missed stateful packet quarantines that hook when quarantine is enabled. Default: 0.".into(),
+        advanced: true, ..Default::default()
+    });
+    values.insert("wasm_script_packet_budget_ms".into(), ConfigValue {
+        typ: "integer".into(), description: "Optional elapsed packet-call budget after guest execution, excluding cold initialization. 0 = disabled. Epoch deadlines are the actual guest execution limit.".into(),
+        advanced: true, ..Default::default()
+    });
+    values.insert("wasm_script_quarantine_on_error".into(), ConfigValue {
+        typ: "boolean".into(), description: "Quarantine a hook on a guest trap, busy timeout or exceeded packet budget until reload. Other hooks and native AA forwarding continue.".into(),
+        advanced: true, ..Default::default()
+    });
+    values.insert("wasm_script_skip_video_packets".into(), ConfigValue {
+        typ: "boolean".into(), description: "Skip video data packets for all hooks on discovered video-only channels. Leave off if a hook needs video. Control packets remain visible.".into(),
+        advanced: true, ..Default::default()
+    });
+    values.insert("wasm_script_packet_effect_policy".into(), ConfigValue {
+        typ: "select".into(), description: "Legacy preserves existing guest behavior. Same-size allows only same-channel, same-header, same-length replacement; no drop or injection. Observe-only rejects all mutations.".into(),
+        values: Some(vec!["legacy".into(), "same-size".into(), "observe-only".into()]), advanced: true, ..Default::default()
+    });
 
     ConfigValues {
         title: "🦾 WASM HOOKS".to_string(),
@@ -1780,6 +1816,12 @@ impl AppConfig {
             value(self.wasm_script_packet_epoch_deadline as i64);
         doc["wasm_script_lifecycle_epoch_deadline"] =
             value(self.wasm_script_lifecycle_epoch_deadline as i64);
+        doc["wasm_script_lock_wait_ms"] = value(self.wasm_script_lock_wait_ms as i64);
+        doc["wasm_script_packet_budget_ms"] = value(self.wasm_script_packet_budget_ms as i64);
+        doc["wasm_script_quarantine_on_error"] = value(self.wasm_script_quarantine_on_error);
+        doc["wasm_script_skip_video_packets"] = value(self.wasm_script_skip_video_packets);
+        doc["wasm_script_packet_effect_policy"] =
+            value(self.wasm_script_packet_effect_policy.clone());
 
         match fs::write(&config_file, doc.to_string()) {
             Ok(()) => {

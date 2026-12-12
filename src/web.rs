@@ -2793,7 +2793,13 @@ async fn run_wasm_ws_hooks(
         return Ok(None);
     }
 
+    if loaded.iter().all(|s| s.engine.runtime_quarantined()) {
+        return Ok(None);
+    }
     for script in loaded {
+        if script.engine.runtime_quarantined() {
+            continue;
+        }
         match script
             .engine
             .ws_script_handler(topic.clone(), payload.clone())

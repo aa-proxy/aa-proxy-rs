@@ -15,7 +15,7 @@ use simplelog::*;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -119,15 +119,17 @@ pub fn start_wasm_engine(
         }
     });
 
-    let script_registry_for_tick = script_registry.clone();
-    runtime.spawn(async move {
-        let mut interval =
-            tokio::time::interval(Duration::from_millis(WASM_EPOCH_TICK_INTERVAL_MS));
-        loop {
-            interval.tick().await;
-            script_registry_for_tick.tick_all();
-        }
-    });
+    // Epoch ticks must not depend on a Tokio worker running guest code.
+    let tick_registry = Arc::downgrade(&script_registry);
+    std::thread::Builder::new()
+        .name("wasm-epoch".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(WASM_EPOCH_TICK_INTERVAL_MS));
+            let Some(registry) = tick_registry.upgrade() else {
+                break;
+            };
+            registry.tick_all();
+        })?;
 
     Ok(script_registry)
 }
@@ -180,6 +182,7 @@ struct EffectiveScriptLimits {
     table_elements_limit: u32,
     packet_epoch_deadline: u64,
     lifecycle_epoch_deadline: u64,
+    quarantine_on_error: bool,
 }
 
 impl EffectiveScriptLimits {
@@ -192,6 +195,7 @@ impl EffectiveScriptLimits {
             table_elements_limit: cfg.wasm_script_table_elements_limit.max(1),
             packet_epoch_deadline: cfg.wasm_script_packet_epoch_deadline.max(1),
             lifecycle_epoch_deadline: cfg.wasm_script_lifecycle_epoch_deadline.max(1),
+            quarantine_on_error: cfg.wasm_script_quarantine_on_error,
         }
     }
 
@@ -391,6 +395,87 @@ fn script_private_hooks_dir(hooks_dir: &Path, script_id: &str) -> Option<PathBuf
     }
 }
 
+const RUNTIME_BUCKETS: [u64; 11] = [
+    100,
+    250,
+    500,
+    1000,
+    2000,
+    5000,
+    10000,
+    20000,
+    50000,
+    100000,
+    u64::MAX,
+];
+#[derive(Default)]
+struct HookRuntime {
+    quarantined: AtomicBool,
+    filtered: AtomicU64,
+    busy: AtomicU64,
+    errors: AtomicU64,
+    calls: AtomicU64,
+    max_us: AtomicU64,
+    buckets: [AtomicU64; 11],
+}
+impl HookRuntime {
+    fn record(&self, us: u64) {
+        let idx = RUNTIME_BUCKETS.iter().position(|&b| us <= b).unwrap_or(10);
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+    }
+    fn snapshot(&self) -> Value {
+        let counts: Vec<u64> = self
+            .buckets
+            .iter()
+            .map(|x| x.load(Ordering::Relaxed))
+            .collect();
+        let total: u64 = counts.iter().sum();
+        let percentile = |p: u64| -> Option<u64> {
+            if total == 0 {
+                return None;
+            }
+            let target = total.saturating_mul(p).div_ceil(100);
+            let mut n = 0;
+            for (i, c) in counts.iter().enumerate() {
+                n += *c;
+                if n >= target {
+                    return Some(if i == 10 {
+                        self.max_us.load(Ordering::Relaxed)
+                    } else {
+                        RUNTIME_BUCKETS[i]
+                    });
+                }
+            }
+            None
+        };
+        serde_json::json!({"quarantined":self.quarantined.load(Ordering::Acquire),"filtered":self.filtered.load(Ordering::Relaxed),"busy_bypass":self.busy.load(Ordering::Relaxed),"errors":self.errors.load(Ordering::Relaxed),"calls":total,"p50_us_upper":percentile(50),"p95_us_upper":percentile(95),"p99_us_upper":percentile(99),"max_us":self.max_us.load(Ordering::Relaxed)})
+    }
+}
+
+#[cfg(test)]
+mod runtime_metric_tests {
+    use super::*;
+    #[test]
+    fn histogram_bounds() {
+        let m = HookRuntime::default();
+        assert!(m.snapshot()["p99_us_upper"].is_null());
+        for _ in 0..95 {
+            m.record(150);
+        }
+        for _ in 0..4 {
+            m.record(1500);
+        }
+        m.record(2400);
+        let v = m.snapshot();
+        assert_eq!(v["calls"], 100);
+        assert_eq!(v["p95_us_upper"], 250);
+        assert_eq!(v["p99_us_upper"], 2000);
+        assert_eq!(v["max_us"], 2400);
+    }
+}
+
 pub struct WasmScriptEngine {
     engine: Engine,
     component: Component,
@@ -401,6 +486,7 @@ pub struct WasmScriptEngine {
     script_parameters: ScriptParameters,
     live: Mutex<Option<LiveScript>>,
     closed: AtomicBool,
+    runtime_metrics: HookRuntime,
 }
 
 impl WasmScriptEngine {
@@ -427,9 +513,11 @@ impl WasmScriptEngine {
             store.limiter(|state| &mut state.limits);
             store.set_epoch_deadline(limits.lifecycle_epoch_deadline);
 
-            let bindings =
-                PacketHook::instantiate_async(&mut store, &self.component, &self.linker).await?;
+            let bindings = PacketHook::instantiate_async(&mut store, &self.component, &self.linker)
+                .await
+                .context("guest component instantiation")?;
 
+            store.set_epoch_deadline(limits.lifecycle_epoch_deadline);
             run_sync_wasm_call(|| {
                 bindings
                     .call_on_create(&mut store)
@@ -477,7 +565,41 @@ impl WasmScriptEngine {
             script_parameters,
             live: Mutex::new(None),
             closed: AtomicBool::new(false),
+            runtime_metrics: HookRuntime::default(),
         })
+    }
+
+    pub(crate) fn runtime_filtered(&self) {
+        self.runtime_metrics
+            .filtered
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn runtime_quarantined(&self) -> bool {
+        self.runtime_metrics.quarantined.load(Ordering::Acquire)
+    }
+    pub(crate) fn runtime_metrics(&self) -> Value {
+        self.runtime_metrics.snapshot()
+    }
+    pub(crate) fn runtime_failure(&self, enabled: bool, reason: &str) {
+        let prior = self.runtime_metrics.errors.fetch_add(1, Ordering::Relaxed);
+        if enabled
+            && !self
+                .runtime_metrics
+                .quarantined
+                .swap(true, Ordering::AcqRel)
+        {
+            log::warn!(
+                "[wasm] hook {} bypassed until reload: {}",
+                self.script_id,
+                reason
+            );
+        } else if !enabled && (prior == 0 || prior % 100 == 0) {
+            log::warn!(
+                "[wasm] hook {} failed (quarantine disabled): {}",
+                self.script_id,
+                reason
+            );
+        }
     }
 
     pub fn script_id(&self) -> &str {
@@ -545,6 +667,15 @@ impl WasmScriptEngine {
                 .with_context(|| {
                     format!("[wasm] running on-config-changed {}", self.path.display())
                 })
+        })
+        .map_err(|err| {
+            log::warn!(
+                "[wasm] hook {} config callback error: {:#}",
+                self.script_id,
+                err
+            );
+            self.runtime_failure(limits.quarantine_on_error, "config callback");
+            err
         })?;
 
         Ok(())
@@ -555,21 +686,97 @@ impl WasmScriptEngine {
         ctx: WasmModifyContext,
         pkt: WasmPacket,
         cfg: ConfigView,
+        host_cfg: &AppConfig,
     ) -> Result<(Decision, ScriptEffects)> {
-        let limits = self.effective_limits().await;
-        let mut live_guard = self.live.lock().await;
-        let live = self.ensure_live(&mut live_guard, limits).await?;
-
+        let forward = || {
+            (
+                Decision::Forward,
+                ScriptEffects::new(self.script_parameters.clone()),
+            )
+        };
+        if self.runtime_quarantined() {
+            return Ok(forward());
+        }
+        let limits = EffectiveScriptLimits::from_config(host_cfg);
+        let mut guard = if host_cfg.wasm_script_lock_wait_ms == 0 {
+            self.live.lock().await
+        } else {
+            match tokio::time::timeout(
+                Duration::from_millis(host_cfg.wasm_script_lock_wait_ms),
+                self.live.lock(),
+            )
+            .await
+            {
+                Ok(guard) => guard,
+                Err(_) => {
+                    self.runtime_metrics.busy.fetch_add(1, Ordering::Relaxed);
+                    self.runtime_failure(
+                        host_cfg.wasm_script_quarantine_on_error,
+                        "packet Store lock timeout",
+                    );
+                    return Ok(forward());
+                }
+            }
+        };
+        if self.runtime_quarantined() {
+            return Ok(forward());
+        }
+        let cold = guard.is_none();
+        let init_start = std::time::Instant::now();
+        let live = match self.ensure_live(&mut guard, limits).await {
+            Ok(live) => live,
+            Err(err) => {
+                log::warn!("[wasm] hook {} initialization error after {} us: {:#}; memory_mb={} lifecycle_ticks={}", self.script_id, init_start.elapsed().as_micros(), err, limits.memory_limit_mb, limits.lifecycle_epoch_deadline);
+                self.runtime_failure(
+                    host_cfg.wasm_script_quarantine_on_error,
+                    "guest initialization failure",
+                );
+                return Ok(forward());
+            }
+        };
+        if cold {
+            log::info!(
+                "[wasm] hook {} initialized in {} us",
+                self.script_id,
+                init_start.elapsed().as_micros()
+            );
+        }
         Self::apply_store_limits(live, limits);
         live.store.data_mut().reset_effects();
         live.store.set_epoch_deadline(limits.packet_epoch_deadline);
-
-        let decision = run_sync_wasm_call(|| {
+        let started = std::time::Instant::now();
+        let result = run_sync_wasm_call(|| {
             live.bindings
                 .call_modify_packet(&mut live.store, &ctx, &pkt, cfg)
-                .with_context(|| format!("[wasm] running wasm script {}", self.path.display()))
-        })?;
-
+        });
+        let elapsed = started.elapsed();
+        let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.runtime_metrics.record(us);
+        let decision = match result {
+            Ok(decision) => decision,
+            Err(err) => {
+                live.store.data_mut().reset_effects();
+                log::warn!("[wasm] hook {} packet error: channel={} id=0x{:04x} flags=0x{:02x} bytes={} elapsed_us={} memory_mb={} packet_ticks={} lifecycle_ticks={} error={:#}", self.script_id, pkt.channel, pkt.message_id, pkt.packet_flags, pkt.payload.len(), us, limits.memory_limit_mb, limits.packet_epoch_deadline, limits.lifecycle_epoch_deadline, err);
+                self.runtime_failure(
+                    host_cfg.wasm_script_quarantine_on_error,
+                    "guest packet trap",
+                );
+                return Ok(forward());
+            }
+        };
+        if host_cfg.wasm_script_packet_budget_ms > 0
+            && elapsed > Duration::from_millis(host_cfg.wasm_script_packet_budget_ms)
+        {
+            live.store.data_mut().reset_effects();
+            self.runtime_failure(
+                host_cfg.wasm_script_quarantine_on_error,
+                "packet elapsed budget exceeded",
+            );
+            return Ok(forward());
+        }
+        if self.runtime_quarantined() {
+            return Ok(forward());
+        }
         Ok((decision, live.store.data().effects.clone()))
     }
 
@@ -578,9 +785,26 @@ impl WasmScriptEngine {
         topic: String,
         payload: String,
     ) -> Result<(String, ScriptEffects)> {
+        if self.runtime_quarantined() {
+            anyhow::bail!(
+                "hook {} quarantined; reload while disconnected",
+                self.script_id
+            );
+        }
         let limits = self.effective_limits().await;
         let mut live_guard = self.live.lock().await;
-        let live = self.ensure_live(&mut live_guard, limits).await?;
+        let live = self
+            .ensure_live(&mut live_guard, limits)
+            .await
+            .map_err(|err| {
+                log::warn!(
+                    "[wasm] hook {} initialization error: {:#}",
+                    self.script_id,
+                    err
+                );
+                self.runtime_failure(limits.quarantine_on_error, "guest initialization failure");
+                err
+            })?;
 
         Self::apply_store_limits(live, limits);
         live.store.data_mut().reset_effects();
@@ -591,6 +815,15 @@ impl WasmScriptEngine {
             live.bindings
                 .call_ws_script_handler(&mut live.store, &topic, &payload)
                 .with_context(|| format!("[wasm] running wasm script {}", self.path.display()))
+        })
+        .map_err(|err| {
+            log::warn!(
+                "[wasm] hook {} command callback error: {:#}",
+                self.script_id,
+                err
+            );
+            self.runtime_failure(limits.quarantine_on_error, "command callback");
+            err
         })?;
 
         Ok((payload, live.store.data().effects.clone()))
@@ -650,6 +883,7 @@ pub struct ScriptRegistry {
 
 struct ScriptRegistryInner {
     scripts: Vec<LoadedScript>,
+    retired: Vec<std::sync::Weak<WasmScriptEngine>>,
     errors: HashMap<PathBuf, String>,
     script_parameters: ScriptParameters,
 }
@@ -658,6 +892,7 @@ impl ScriptRegistryInner {
     fn new(script_parameters: ScriptParameters) -> Self {
         Self {
             scripts: Vec::new(),
+            retired: Vec::new(),
             errors: HashMap::new(),
             script_parameters,
         }
@@ -680,7 +915,10 @@ impl ScriptRegistry {
     pub async fn destroy_all(&self) {
         let old_scripts = {
             let mut g = self.inner.write().unwrap();
-            std::mem::take(&mut g.scripts)
+            let old = std::mem::take(&mut g.scripts);
+            g.retired
+                .extend(old.iter().map(|s| Arc::downgrade(&s.engine)));
+            old
         };
 
         destroy_loaded_scripts(old_scripts).await;
@@ -703,6 +941,8 @@ impl ScriptRegistry {
 
                 let mut g = self.inner.write().unwrap();
                 let old_scripts = std::mem::take(&mut g.scripts);
+                g.retired
+                    .extend(old_scripts.iter().map(|s| Arc::downgrade(&s.engine)));
                 g.errors = errors;
 
                 return old_scripts;
@@ -740,6 +980,9 @@ impl ScriptRegistry {
 
         let mut g = self.inner.write().unwrap();
         let old_scripts = std::mem::replace(&mut g.scripts, scripts);
+        g.retired
+            .extend(old_scripts.iter().map(|s| Arc::downgrade(&s.engine)));
+        g.retired.retain(|s| s.strong_count() > 0);
         g.errors = errors;
 
         old_scripts
@@ -760,8 +1003,16 @@ impl ScriptRegistry {
     }
 
     pub fn tick_all(&self) {
-        for script in self.list_scripts() {
-            script.engine.tick_epoch();
+        let engines = {
+            let g = self.inner.read().unwrap();
+            g.scripts
+                .iter()
+                .map(|s| s.engine.clone())
+                .chain(g.retired.iter().filter_map(|s| s.upgrade()))
+                .collect::<Vec<_>>()
+        };
+        for engine in engines {
+            engine.tick_epoch();
         }
     }
 

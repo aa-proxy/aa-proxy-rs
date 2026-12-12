@@ -158,6 +158,8 @@ pub const DHU_MAKE: &str = "Google";
 pub const DHU_MODEL: &str = "Desktop Head Unit";
 
 pub struct ModifyContext {
+    #[cfg(feature = "wasm-scripting")]
+    wasm_video_channels: HashSet<u8>,
     pub(crate) sensor_channel: Option<u8>,
     pub(crate) sensors: Option<Vec<Sensor>>,
     pub(crate) nav_channel: Option<u8>,
@@ -1225,7 +1227,42 @@ async fn run_wasm_hooks(
         return Ok(None);
     }
 
+    // Learn from complete original SDR before any guest changes. Opt-in for all hooks.
+    let id = u16::from_be_bytes([pkt.payload[0], pkt.payload[1]]);
+    if pkt.channel == 0 {
+        if (pkt.flags & 3) != 3 || matches!(id, 1 | 2 | 5 | 15 | 16 | 26) {
+            ctx.wasm_video_channels.clear();
+        }
+        if id == 6 && (pkt.flags & 3) == 3 {
+            ctx.wasm_video_channels.clear();
+            if pkt.payload.len() <= 65536 {
+                if let Ok(sdr) = ServiceDiscoveryResponse::parse_from_bytes(&pkt.payload[2..]) {
+                    for svc in &sdr.services {
+                        if is_video_media_sink(svc)
+                            && svc.media_sink_service.audio_configs.is_empty()
+                        {
+                            if let Ok(ch) = u8::try_from(svc.id()) {
+                                if ch != 0 {
+                                    ctx.wasm_video_channels.insert(ch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for script in loaded {
+        // Skip only complete video data messages; preserve discovery, setup and control traffic.
+        if script.engine.runtime_quarantined()
+            || (cfg.wasm_script_skip_video_packets
+                && ctx.wasm_video_channels.contains(&pkt.channel)
+                && (pkt.flags & 3) == 3
+                && matches!(id, 0 | 1))
+        {
+            script.engine.runtime_filtered();
+            continue;
+        }
         let wasm_ctx = to_wasm_modify_context(ctx);
         let wasm_pkt = to_wasm_packet(
             match proxy_type {
@@ -1238,10 +1275,42 @@ async fn run_wasm_hooks(
 
         match script
             .engine
-            .modify_packet(wasm_ctx, wasm_pkt, wasm_cfg)
+            .modify_packet(wasm_ctx, wasm_pkt, wasm_cfg, cfg)
             .await
         {
             Ok((decision, effects)) => {
+                let mutates = effects.replacement.is_some()
+                    || !effects.packets.is_empty()
+                    || matches!(decision, Decision::Drop);
+                let valid = match cfg.wasm_script_packet_effect_policy.as_str() {
+                    "legacy" => true,
+                    "same-size" => {
+                        effects.packets.is_empty()
+                            && !matches!(decision, Decision::Drop)
+                            && effects.replacement.as_ref().map_or(true, |r| {
+                                r.channel == pkt.channel
+                                    && r.packet_flags == pkt.flags
+                                    && r.final_length == pkt.final_length
+                                    && r.message_id
+                                        == pkt
+                                            .payload
+                                            .get(..2)
+                                            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                                            .unwrap_or(0)
+                                    && r.payload.len() == pkt.payload.len()
+                                    && r.payload.get(..2) == pkt.payload.get(..2)
+                            })
+                    }
+                    // Unknown policy fails safe as observe-only.
+                    _ => !mutates,
+                };
+                if !valid {
+                    script.engine.runtime_failure(
+                        cfg.wasm_script_quarantine_on_error,
+                        "packet effects rejected by host policy",
+                    );
+                    continue;
+                }
                 let has_replacement = effects.replacement.is_some();
                 if let Some(replacement) = effects.replacement {
                     apply_wasm_packet(pkt, replacement);
@@ -4575,6 +4644,8 @@ pub async fn proxy<D: IoDeviceTrait>(
 
     // main data processing/transfer loop
     let mut ctx = ModifyContext {
+        #[cfg(feature = "wasm-scripting")]
+        wasm_video_channels: HashSet::new(),
         sensor_channel: None,
         sensors: None,
         input_channel: None,
@@ -5086,6 +5157,8 @@ mod tests {
     fn test_ctx() -> ModifyContext {
         let (ev_tx, _) = mpsc::channel(1);
         ModifyContext {
+            #[cfg(feature = "wasm-scripting")]
+            wasm_video_channels: HashSet::new(),
             sensor_channel: None,
             sensors: None,
             nav_channel: None,
