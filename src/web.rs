@@ -207,6 +207,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/map-album-art-status", get(map_album_art_status_handler))
         .route("/download", get(download_handler))
+        .route("/audio-source-test", get(audio_source_status).post(audio_source_start).delete(audio_source_stop))
         .route("/logs", get(crate::log_web::snapshot))
         .route("/logs/stream", get(crate::log_web::stream))
         .route("/logs/export", get(crate::log_web::export))
@@ -2023,6 +2024,30 @@ pub async fn version_handler() -> impl IntoResponse {
         "board": device_info::board_prefix(),
         "model": device_info::get_sbc_model().ok()
     }))
+}
+
+async fn audio_source_status() -> impl IntoResponse {
+    #[cfg(feature = "wasm-scripting")]
+    { return Json(crate::mitm::audio_source_test::status()); }
+    #[cfg(not(feature = "wasm-scripting"))]
+    { Json(json!({"state":"unavailable","ready":false})) }
+}
+#[derive(Deserialize)]
+struct AudioSourceTestRequest { mode: String, seconds: u64 }
+async fn audio_source_start(Json(request): Json<AudioSourceTestRequest>) -> impl IntoResponse {
+    #[cfg(feature = "wasm-scripting")]
+    { match crate::mitm::audio_source_test::request(&request.mode, request.seconds) {
+        Ok(value) => return (StatusCode::ACCEPTED, Json(value)),
+        Err(reason) => return (StatusCode::CONFLICT, Json(json!({"error":reason}))),
+    }}
+    #[cfg(not(feature = "wasm-scripting"))]
+    { let _ = request; (StatusCode::NOT_IMPLEMENTED, Json(json!({"error":"wasm-scripting disabled"}))) }
+}
+async fn audio_source_stop() -> impl IntoResponse {
+    #[cfg(feature = "wasm-scripting")]
+    { return Json(crate::mitm::audio_source_test::cancel()); }
+    #[cfg(not(feature = "wasm-scripting"))]
+    { Json(json!({"accepted":false})) }
 }
 
 async fn logo_handler() -> impl IntoResponse {
