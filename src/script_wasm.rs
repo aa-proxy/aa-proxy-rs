@@ -37,13 +37,13 @@ pub mod bindings {
     });
 }
 
-use self::bindings::aa::packet::{app_services, host};
-use crate::app_services::Registration;
 use self::bindings::aa::packet::types::{
-    ConfigView, CustomConfigEntry, CustomConfigSection, Decision, ModifyContext as WasmModifyContext,
-    Packet as WasmPacket, ProxyType,
+    ConfigView, CustomConfigEntry, CustomConfigSection, Decision,
+    ModifyContext as WasmModifyContext, Packet as WasmPacket, ProxyType,
 };
+use self::bindings::aa::packet::{app_services, host};
 use self::bindings::PacketHook;
+use crate::app_services::Registration;
 
 pub fn start_wasm_engine(
     runtime: &mut Runtime,
@@ -123,13 +123,15 @@ pub fn start_wasm_engine(
 
     // Epoch ticks must not depend on a Tokio worker running guest code.
     let tick_registry = Arc::downgrade(&script_registry);
-    std::thread::Builder::new().name("wasm-epoch".into()).spawn(move || {
-        loop {
+    std::thread::Builder::new()
+        .name("wasm-epoch".into())
+        .spawn(move || loop {
             std::thread::sleep(Duration::from_millis(WASM_EPOCH_TICK_INTERVAL_MS));
-            let Some(registry) = tick_registry.upgrade() else { break; };
+            let Some(registry) = tick_registry.upgrade() else {
+                break;
+            };
             registry.tick_all();
-        }
-    })?;
+        })?;
 
     // One consumer for all WASM subscriptions, independent of web sockets.
     let telemetry_registry = script_registry.clone();
@@ -143,10 +145,15 @@ pub fn start_wasm_engine(
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
-            if !is_telemetry_topic(&ev.topic) || ev.payload.len() > 65536 { continue; }
+            if !is_telemetry_topic(&ev.topic) || ev.payload.len() > 65536 {
+                continue;
+            }
             for script in telemetry_registry.list_scripts() {
                 if let Err(err) = script.engine.dispatch_telemetry(&ev).await {
-                    log::warn!("[wasm] telemetry hook failed [{}]: {err:#}", script.path.display());
+                    log::warn!(
+                        "[wasm] telemetry hook failed [{}]: {err:#}",
+                        script.path.display()
+                    );
                 }
             }
         }
@@ -341,7 +348,9 @@ impl host::Host for ScriptState {
 
     fn send_ws_event(&mut self, topic: String, payload: String) -> bool {
         // No telemetry feedback loops, including cycles across two topics.
-        if self.in_telemetry_callback && is_telemetry_topic(&topic) { return false; }
+        if self.in_telemetry_callback && is_telemetry_topic(&topic) {
+            return false;
+        }
         match self
             .effects
             .script_parameters
@@ -391,7 +400,9 @@ impl host::Host for ScriptState {
     }
 
     fn get_config(&mut self, name: String) -> Option<String> {
-        if name == crate::app_services::PAIRING_FIELD { return None; }
+        if name == crate::app_services::PAIRING_FIELD {
+            return None;
+        }
         self.effects
             .script_parameters
             .wasm_config_store
@@ -401,29 +412,51 @@ impl host::Host for ScriptState {
 
 impl app_services::Host for ScriptState {
     fn register_service(&mut self, port: u16, topic: String) -> bool {
-        let Some(registration) = Registration::new(port, topic) else { return false; };
-        let Ok(mut slot) = self.app_registration.lock() else { return false; };
-        if let Some(existing) = slot.as_ref() { return existing == &registration; }
+        let Some(registration) = Registration::new(port, topic) else {
+            return false;
+        };
+        let Ok(mut slot) = self.app_registration.lock() else {
+            return false;
+        };
+        if let Some(existing) = slot.as_ref() {
+            return existing == &registration;
+        }
         *slot = Some(registration);
         true
     }
 }
 
 impl bindings::aa::packet::vehicle_data::Host for ScriptState {
-    fn get_sdr(&mut self)->Option<Vec<u8>> { crate::vehicle_data::get_sdr() }
-    fn get_state(&mut self)->String { crate::vehicle_data::get_state(self.raw_hu_packet) }
+    fn get_sdr(&mut self) -> Option<Vec<u8>> {
+        crate::vehicle_data::get_sdr()
+    }
+    fn get_state(&mut self) -> String {
+        crate::vehicle_data::get_state(self.raw_hu_packet)
+    }
 }
 
 /// Existing event bus topics, not an authority for vehicle control (the bus also
 /// accepts client events). Use vehicle-data/get-state for authoritative HU input.
 pub(crate) fn is_telemetry_topic(topic: &str) -> bool {
-    matches!(topic, "speed" | "location" | "odometer" | "tpms" | "battery" |
-        "vehicle_energy_forecast" | "vehicle.raw" | "vehicle.input")
+    matches!(
+        topic,
+        "speed"
+            | "location"
+            | "odometer"
+            | "tpms"
+            | "battery"
+            | "vehicle_energy_forecast"
+            | "vehicle.raw"
+            | "vehicle.input"
+    )
 }
 impl bindings::aa::packet::ws_events::Host for ScriptState {
     fn subscribe(&mut self, topic: String) -> bool {
-        if !is_telemetry_topic(&topic) { return false; }
-        self.telemetry_topics.insert(topic); true
+        if !is_telemetry_topic(&topic) {
+            return false;
+        }
+        self.telemetry_topics.insert(topic);
+        true
     }
     fn unsubscribe(&mut self, topic: String) -> bool {
         self.telemetry_topics.remove(&topic)
@@ -459,35 +492,85 @@ fn script_private_hooks_dir(hooks_dir: &Path, script_id: &str) -> Option<PathBuf
     }
 }
 
-const RUNTIME_BUCKETS: [u64; 11] = [100,250,500,1000,2000,5000,10000,20000,50000,100000,u64::MAX];
+const RUNTIME_BUCKETS: [u64; 11] = [
+    100,
+    250,
+    500,
+    1000,
+    2000,
+    5000,
+    10000,
+    20000,
+    50000,
+    100000,
+    u64::MAX,
+];
 #[derive(Default)]
 struct HookRuntime {
-    quarantined: AtomicBool, filtered: AtomicU64, busy: AtomicU64, errors: AtomicU64,
-    calls: AtomicU64, max_us: AtomicU64, buckets: [AtomicU64; 11],
+    quarantined: AtomicBool,
+    filtered: AtomicU64,
+    busy: AtomicU64,
+    errors: AtomicU64,
+    calls: AtomicU64,
+    max_us: AtomicU64,
+    buckets: [AtomicU64; 11],
 }
 impl HookRuntime {
     fn record(&self, us: u64) {
-        let idx=RUNTIME_BUCKETS.iter().position(|&b|us<=b).unwrap_or(10);
-        self.buckets[idx].fetch_add(1,Ordering::Relaxed);
-        self.calls.fetch_add(1,Ordering::Relaxed);
-        self.max_us.fetch_max(us,Ordering::Relaxed);
+        let idx = RUNTIME_BUCKETS.iter().position(|&b| us <= b).unwrap_or(10);
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
     }
-    fn snapshot(&self)->Value {
-        let counts:Vec<u64>=self.buckets.iter().map(|x|x.load(Ordering::Relaxed)).collect();
-        let total:u64=counts.iter().sum();
-        let percentile=|p:u64| -> Option<u64> {
-            if total==0{return None;} let target=total.saturating_mul(p).div_ceil(100);
-            let mut n=0;for (i,c) in counts.iter().enumerate(){n+=*c;if n>=target{return Some(if i==10{self.max_us.load(Ordering::Relaxed)}else{RUNTIME_BUCKETS[i]});}} None
+    fn snapshot(&self) -> Value {
+        let counts: Vec<u64> = self
+            .buckets
+            .iter()
+            .map(|x| x.load(Ordering::Relaxed))
+            .collect();
+        let total: u64 = counts.iter().sum();
+        let percentile = |p: u64| -> Option<u64> {
+            if total == 0 {
+                return None;
+            }
+            let target = total.saturating_mul(p).div_ceil(100);
+            let mut n = 0;
+            for (i, c) in counts.iter().enumerate() {
+                n += *c;
+                if n >= target {
+                    return Some(if i == 10 {
+                        self.max_us.load(Ordering::Relaxed)
+                    } else {
+                        RUNTIME_BUCKETS[i]
+                    });
+                }
+            }
+            None
         };
         serde_json::json!({"quarantined":self.quarantined.load(Ordering::Acquire),"filtered":self.filtered.load(Ordering::Relaxed),"busy_bypass":self.busy.load(Ordering::Relaxed),"errors":self.errors.load(Ordering::Relaxed),"calls":total,"p50_us_upper":percentile(50),"p95_us_upper":percentile(95),"p99_us_upper":percentile(99),"max_us":self.max_us.load(Ordering::Relaxed)})
     }
 }
 
-
 #[cfg(test)]
 mod runtime_metric_tests {
- use super::*;
- #[test] fn histogram_bounds(){let m=HookRuntime::default();assert!(m.snapshot()["p99_us_upper"].is_null());for _ in 0..95{m.record(150);}for _ in 0..4{m.record(1500);}m.record(2400);let v=m.snapshot();assert_eq!(v["calls"],100);assert_eq!(v["p95_us_upper"],250);assert_eq!(v["p99_us_upper"],2000);assert_eq!(v["max_us"],2400);}
+    use super::*;
+    #[test]
+    fn histogram_bounds() {
+        let m = HookRuntime::default();
+        assert!(m.snapshot()["p99_us_upper"].is_null());
+        for _ in 0..95 {
+            m.record(150);
+        }
+        for _ in 0..4 {
+            m.record(1500);
+        }
+        m.record(2400);
+        let v = m.snapshot();
+        assert_eq!(v["calls"], 100);
+        assert_eq!(v["p95_us_upper"], 250);
+        assert_eq!(v["p99_us_upper"], 2000);
+        assert_eq!(v["max_us"], 2400);
+    }
 }
 
 pub struct WasmScriptEngine {
@@ -529,9 +612,9 @@ impl WasmScriptEngine {
             store.limiter(|state| &mut state.limits);
             store.set_epoch_deadline(limits.lifecycle_epoch_deadline);
 
-            let bindings =
-                PacketHook::instantiate_async(&mut store, &self.component, &self.linker).await
-                    .context("guest component instantiation")?;
+            let bindings = PacketHook::instantiate_async(&mut store, &self.component, &self.linker)
+                .await
+                .context("guest component instantiation")?;
 
             store.set_epoch_deadline(limits.lifecycle_epoch_deadline);
             run_sync_wasm_call(|| {
@@ -572,11 +655,18 @@ impl WasmScriptEngine {
         )?;
 
         bindings::aa::packet::app_services::add_to_linker::<ScriptState, HasSelf<ScriptState>>(
-            &mut linker, |s| s,
+            &mut linker,
+            |s| s,
         )?;
 
-        bindings::aa::packet::vehicle_data::add_to_linker::<ScriptState, HasSelf<ScriptState>>(&mut linker, |s| s)?;
-        bindings::aa::packet::ws_events::add_to_linker::<ScriptState, HasSelf<ScriptState>>(&mut linker, |s| s)?;
+        bindings::aa::packet::vehicle_data::add_to_linker::<ScriptState, HasSelf<ScriptState>>(
+            &mut linker,
+            |s| s,
+        )?;
+        bindings::aa::packet::ws_events::add_to_linker::<ScriptState, HasSelf<ScriptState>>(
+            &mut linker,
+            |s| s,
+        )?;
 
         Ok(Self {
             engine,
@@ -594,19 +684,42 @@ impl WasmScriptEngine {
     }
 
     pub(crate) fn app_registration(&self) -> Option<Registration> {
-        if self.closed.load(Ordering::Acquire) { return None; }
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
         self.app_registration.lock().ok()?.clone()
     }
 
-    pub(crate) fn runtime_filtered(&self) { self.runtime_metrics.filtered.fetch_add(1, Ordering::Relaxed); }
-    pub(crate) fn runtime_quarantined(&self) -> bool { self.runtime_metrics.quarantined.load(Ordering::Acquire) }
-    pub(crate) fn runtime_metrics(&self) -> Value { self.runtime_metrics.snapshot() }
+    pub(crate) fn runtime_filtered(&self) {
+        self.runtime_metrics
+            .filtered
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn runtime_quarantined(&self) -> bool {
+        self.runtime_metrics.quarantined.load(Ordering::Acquire)
+    }
+    pub(crate) fn runtime_metrics(&self) -> Value {
+        self.runtime_metrics.snapshot()
+    }
     pub(crate) fn runtime_failure(&self, enabled: bool, reason: &str) {
         let prior = self.runtime_metrics.errors.fetch_add(1, Ordering::Relaxed);
-        if enabled && !self.runtime_metrics.quarantined.swap(true, Ordering::AcqRel) {
-            log::warn!("[wasm] hook {} bypassed until reload: {}", self.script_id, reason);
+        if enabled
+            && !self
+                .runtime_metrics
+                .quarantined
+                .swap(true, Ordering::AcqRel)
+        {
+            log::warn!(
+                "[wasm] hook {} bypassed until reload: {}",
+                self.script_id,
+                reason
+            );
         } else if !enabled && (prior == 0 || prior % 100 == 0) {
-            log::warn!("[wasm] hook {} failed (quarantine disabled): {}", self.script_id, reason);
+            log::warn!(
+                "[wasm] hook {} failed (quarantine disabled): {}",
+                self.script_id,
+                reason
+            );
         }
     }
 
@@ -640,7 +753,9 @@ impl WasmScriptEngine {
 
         // This name is reserved for host-managed provisioning, not a guest setting.
         for section in &mut sections {
-            section.values.retain(|entry| entry.name != crate::app_services::PAIRING_FIELD);
+            section
+                .values
+                .retain(|entry| entry.name != crate::app_services::PAIRING_FIELD);
         }
         for section in &sections {
             for entry in &section.values {
@@ -680,11 +795,18 @@ impl WasmScriptEngine {
     pub async fn on_config_changed(&self, name: String, value: Value) -> Result<()> {
         let limits = self.effective_limits().await;
         let mut live_guard = self.live.lock().await;
-        let live = self.ensure_live(&mut live_guard, limits).await.map_err(|err| {
-            log::warn!("[wasm] hook {} initialization error: {:#}", self.script_id, err);
-            self.runtime_failure(limits.quarantine_on_error, "guest initialization failure");
-            err
-        })?;
+        let live = self
+            .ensure_live(&mut live_guard, limits)
+            .await
+            .map_err(|err| {
+                log::warn!(
+                    "[wasm] hook {} initialization error: {:#}",
+                    self.script_id,
+                    err
+                );
+                self.runtime_failure(limits.quarantine_on_error, "guest initialization failure");
+                err
+            })?;
 
         Self::apply_store_limits(live, limits);
         live.store.data_mut().reset_effects();
@@ -698,8 +820,13 @@ impl WasmScriptEngine {
                 .with_context(|| {
                     format!("[wasm] running on-config-changed {}", self.path.display())
                 })
-        }).map_err(|err| {
-            log::warn!("[wasm] hook {} config callback error: {:#}", self.script_id, err);
+        })
+        .map_err(|err| {
+            log::warn!(
+                "[wasm] hook {} config callback error: {:#}",
+                self.script_id,
+                err
+            );
             self.runtime_failure(limits.quarantine_on_error, "config callback");
             err
         })?;
@@ -708,42 +835,75 @@ impl WasmScriptEngine {
     }
 
     pub async fn modify_packet(
-        &self, ctx: WasmModifyContext, pkt: WasmPacket, cfg: ConfigView,
-        raw_hu_packet: bool, host_cfg: &AppConfig,
+        &self,
+        ctx: WasmModifyContext,
+        pkt: WasmPacket,
+        cfg: ConfigView,
+        raw_hu_packet: bool,
+        host_cfg: &AppConfig,
     ) -> Result<(Decision, ScriptEffects)> {
-        let forward = || (Decision::Forward, ScriptEffects::new(self.script_parameters.clone()));
-        if self.runtime_quarantined() { return Ok(forward()); }
+        let forward = || {
+            (
+                Decision::Forward,
+                ScriptEffects::new(self.script_parameters.clone()),
+            )
+        };
+        if self.runtime_quarantined() {
+            return Ok(forward());
+        }
         let limits = EffectiveScriptLimits::from_config(host_cfg);
         let mut guard = if host_cfg.wasm_script_lock_wait_ms == 0 {
             self.live.lock().await
         } else {
-            match tokio::time::timeout(Duration::from_millis(host_cfg.wasm_script_lock_wait_ms), self.live.lock()).await {
+            match tokio::time::timeout(
+                Duration::from_millis(host_cfg.wasm_script_lock_wait_ms),
+                self.live.lock(),
+            )
+            .await
+            {
                 Ok(guard) => guard,
                 Err(_) => {
                     self.runtime_metrics.busy.fetch_add(1, Ordering::Relaxed);
-                    self.runtime_failure(host_cfg.wasm_script_quarantine_on_error, "packet Store lock timeout");
+                    self.runtime_failure(
+                        host_cfg.wasm_script_quarantine_on_error,
+                        "packet Store lock timeout",
+                    );
                     return Ok(forward());
                 }
             }
         };
-        if self.runtime_quarantined() { return Ok(forward()); }
+        if self.runtime_quarantined() {
+            return Ok(forward());
+        }
         let cold = guard.is_none();
         let init_start = std::time::Instant::now();
         let live = match self.ensure_live(&mut guard, limits).await {
             Ok(live) => live,
             Err(err) => {
                 log::warn!("[wasm] hook {} initialization error after {} us: {:#}; memory_mb={} lifecycle_ticks={}", self.script_id, init_start.elapsed().as_micros(), err, limits.memory_limit_mb, limits.lifecycle_epoch_deadline);
-                self.runtime_failure(host_cfg.wasm_script_quarantine_on_error, "guest initialization failure");
+                self.runtime_failure(
+                    host_cfg.wasm_script_quarantine_on_error,
+                    "guest initialization failure",
+                );
                 return Ok(forward());
             }
         };
-        if cold { log::info!("[wasm] hook {} initialized in {} us", self.script_id, init_start.elapsed().as_micros()); }
+        if cold {
+            log::info!(
+                "[wasm] hook {} initialized in {} us",
+                self.script_id,
+                init_start.elapsed().as_micros()
+            );
+        }
         Self::apply_store_limits(live, limits);
         live.store.data_mut().reset_effects();
         live.store.data_mut().raw_hu_packet = raw_hu_packet;
         live.store.set_epoch_deadline(limits.packet_epoch_deadline);
         let started = std::time::Instant::now();
-        let result = run_sync_wasm_call(|| live.bindings.call_modify_packet(&mut live.store, &ctx, &pkt, cfg));
+        let result = run_sync_wasm_call(|| {
+            live.bindings
+                .call_modify_packet(&mut live.store, &ctx, &pkt, cfg)
+        });
         let elapsed = started.elapsed();
         let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
         self.runtime_metrics.record(us);
@@ -752,16 +912,26 @@ impl WasmScriptEngine {
             Err(err) => {
                 live.store.data_mut().reset_effects();
                 log::warn!("[wasm] hook {} packet error: channel={} id=0x{:04x} flags=0x{:02x} bytes={} elapsed_us={} memory_mb={} packet_ticks={} lifecycle_ticks={} error={:#}", self.script_id, pkt.channel, pkt.message_id, pkt.packet_flags, pkt.payload.len(), us, limits.memory_limit_mb, limits.packet_epoch_deadline, limits.lifecycle_epoch_deadline, err);
-                self.runtime_failure(host_cfg.wasm_script_quarantine_on_error, "guest packet trap");
+                self.runtime_failure(
+                    host_cfg.wasm_script_quarantine_on_error,
+                    "guest packet trap",
+                );
                 return Ok(forward());
             }
         };
-        if host_cfg.wasm_script_packet_budget_ms > 0 && elapsed > Duration::from_millis(host_cfg.wasm_script_packet_budget_ms) {
+        if host_cfg.wasm_script_packet_budget_ms > 0
+            && elapsed > Duration::from_millis(host_cfg.wasm_script_packet_budget_ms)
+        {
             live.store.data_mut().reset_effects();
-            self.runtime_failure(host_cfg.wasm_script_quarantine_on_error, "packet elapsed budget exceeded");
+            self.runtime_failure(
+                host_cfg.wasm_script_quarantine_on_error,
+                "packet elapsed budget exceeded",
+            );
             return Ok(forward());
         }
-        if self.runtime_quarantined() { return Ok(forward()); }
+        if self.runtime_quarantined() {
+            return Ok(forward());
+        }
         Ok((decision, live.store.data().effects.clone()))
     }
 
@@ -770,14 +940,26 @@ impl WasmScriptEngine {
         topic: String,
         payload: String,
     ) -> Result<(String, ScriptEffects)> {
-        if self.runtime_quarantined() { anyhow::bail!("hook {} quarantined; reload while disconnected", self.script_id); }
+        if self.runtime_quarantined() {
+            anyhow::bail!(
+                "hook {} quarantined; reload while disconnected",
+                self.script_id
+            );
+        }
         let limits = self.effective_limits().await;
         let mut live_guard = self.live.lock().await;
-        let live = self.ensure_live(&mut live_guard, limits).await.map_err(|err| {
-            log::warn!("[wasm] hook {} initialization error: {:#}", self.script_id, err);
-            self.runtime_failure(limits.quarantine_on_error, "guest initialization failure");
-            err
-        })?;
+        let live = self
+            .ensure_live(&mut live_guard, limits)
+            .await
+            .map_err(|err| {
+                log::warn!(
+                    "[wasm] hook {} initialization error: {:#}",
+                    self.script_id,
+                    err
+                );
+                self.runtime_failure(limits.quarantine_on_error, "guest initialization failure");
+                err
+            })?;
 
         Self::apply_store_limits(live, limits);
         live.store.data_mut().reset_effects();
@@ -788,8 +970,13 @@ impl WasmScriptEngine {
             live.bindings
                 .call_ws_script_handler(&mut live.store, &topic, &payload)
                 .with_context(|| format!("[wasm] running wasm script {}", self.path.display()))
-        }).map_err(|err| {
-            log::warn!("[wasm] hook {} command callback error: {:#}", self.script_id, err);
+        })
+        .map_err(|err| {
+            log::warn!(
+                "[wasm] hook {} command callback error: {:#}",
+                self.script_id,
+                err
+            );
             self.runtime_failure(limits.quarantine_on_error, "command callback");
             err
         })?;
@@ -798,31 +985,45 @@ impl WasmScriptEngine {
     }
 
     async fn dispatch_telemetry(&self, ev: &ServerEvent) -> Result<()> {
-        if self.closed.load(Ordering::Acquire) || self.runtime_quarantined() { return Ok(()); }
+        if self.closed.load(Ordering::Acquire) || self.runtime_quarantined() {
+            return Ok(());
+        }
         let limits = self.effective_limits().await;
         // A single bounded broadcast receiver; wait for the serialized Store
         // instead of losing every notification emitted during packet handling.
         // The broadcast receiver reports lag rather than growing an unbounded queue.
         let mut guard = self.live.lock().await;
-        if self.closed.load(Ordering::Acquire) || self.runtime_quarantined() { return Ok(()); }
+        if self.closed.load(Ordering::Acquire) || self.runtime_quarantined() {
+            return Ok(());
+        }
         let live = self.ensure_live(&mut guard, limits).await.map_err(|err| {
-            self.runtime_failure(limits.quarantine_on_error, "telemetry initialization failure");
+            self.runtime_failure(
+                limits.quarantine_on_error,
+                "telemetry initialization failure",
+            );
             err
         })?;
-        if !live.store.data().telemetry_topics.contains(&ev.topic) { return Ok(()); }
+        if !live.store.data().telemetry_topics.contains(&ev.topic) {
+            return Ok(());
+        }
         Self::apply_store_limits(live, limits);
         live.store.data_mut().reset_effects();
         live.store.data_mut().in_telemetry_callback = true;
         live.store.set_epoch_deadline(limits.packet_epoch_deadline);
-        let result = run_sync_wasm_call(|| live.bindings.call_ws_script_handler(
-            &mut live.store, &ev.topic, &ev.payload));
+        let result = run_sync_wasm_call(|| {
+            live.bindings
+                .call_ws_script_handler(&mut live.store, &ev.topic, &ev.payload)
+        });
         live.store.data_mut().in_telemetry_callback = false;
         // Never turn event return values into new bus events or packet actions.
         live.store.data_mut().reset_effects();
-        result.map(|_| ()).context("telemetry callback").map_err(|err| {
-            self.runtime_failure(limits.quarantine_on_error, "telemetry callback trap");
-            err
-        })
+        result
+            .map(|_| ())
+            .context("telemetry callback")
+            .map_err(|err| {
+                self.runtime_failure(limits.quarantine_on_error, "telemetry callback trap");
+                err
+            })
     }
 
     pub async fn destroy(&self) -> Result<()> {
@@ -912,7 +1113,8 @@ impl ScriptRegistry {
         let old_scripts = {
             let mut g = self.inner.write().unwrap();
             let old = std::mem::take(&mut g.scripts);
-            g.retired.extend(old.iter().map(|s| Arc::downgrade(&s.engine)));
+            g.retired
+                .extend(old.iter().map(|s| Arc::downgrade(&s.engine)));
             old
         };
 
@@ -936,7 +1138,8 @@ impl ScriptRegistry {
 
                 let mut g = self.inner.write().unwrap();
                 let old_scripts = std::mem::take(&mut g.scripts);
-                g.retired.extend(old_scripts.iter().map(|s| Arc::downgrade(&s.engine)));
+                g.retired
+                    .extend(old_scripts.iter().map(|s| Arc::downgrade(&s.engine)));
                 g.errors = errors;
 
                 return old_scripts;
@@ -974,7 +1177,8 @@ impl ScriptRegistry {
 
         let mut g = self.inner.write().unwrap();
         let old_scripts = std::mem::replace(&mut g.scripts, scripts);
-        g.retired.extend(old_scripts.iter().map(|s| Arc::downgrade(&s.engine)));
+        g.retired
+            .extend(old_scripts.iter().map(|s| Arc::downgrade(&s.engine)));
         g.retired.retain(|s| s.strong_count() > 0);
         g.errors = errors;
 
@@ -998,9 +1202,15 @@ impl ScriptRegistry {
     pub fn tick_all(&self) {
         let engines = {
             let g = self.inner.read().unwrap();
-            g.scripts.iter().map(|s| s.engine.clone()).chain(g.retired.iter().filter_map(|s| s.upgrade())).collect::<Vec<_>>()
+            g.scripts
+                .iter()
+                .map(|s| s.engine.clone())
+                .chain(g.retired.iter().filter_map(|s| s.upgrade()))
+                .collect::<Vec<_>>()
         };
-        for engine in engines { engine.tick_epoch(); }
+        for engine in engines {
+            engine.tick_epoch();
+        }
     }
 
     pub async fn append_custom_config_sections(&self, config_json: &mut ConfigJson) {
@@ -1074,10 +1284,20 @@ impl ScriptRegistry {
             .with_context(|| format!("unknown wasm script config namespace: {script_id}"))?;
 
         if name == crate::app_services::PAIRING_FIELD {
-            let raw = value.as_str().context("pairing value must be a string")?.trim();
-            if raw.is_empty() { return Ok(()); }
-            if script.engine.app_registration().is_none() { script.engine.custom_configs().await?; }
-            anyhow::ensure!(script.engine.app_registration().is_some(), "script has no registered app service");
+            let raw = value
+                .as_str()
+                .context("pairing value must be a string")?
+                .trim();
+            if raw.is_empty() {
+                return Ok(());
+            }
+            if script.engine.app_registration().is_none() {
+                script.engine.custom_configs().await?;
+            }
+            anyhow::ensure!(
+                script.engine.app_registration().is_some(),
+                "script has no registered app service"
+            );
             return crate::app_services::update_pairing_key(script_id, raw.to_string()).await;
         }
         script.engine.script_parameters.wasm_config_store.set_json(
@@ -1267,7 +1487,11 @@ mod pairing_config_layout_tests {
                 vec![
                     section("Engine", "volume", "integer"),
                     section("Connection", "enabled", "boolean"),
-                    section("Old pairing title", crate::app_services::PAIRING_FIELD, "string"),
+                    section(
+                        "Old pairing title",
+                        crate::app_services::PAIRING_FIELD,
+                        "string",
+                    ),
                 ],
             );
         }
@@ -1279,7 +1503,9 @@ mod pairing_config_layout_tests {
             assert_eq!(card.subsections[2].title, "App Pairing");
             let key = wasm_config_key(id, crate::app_services::PAIRING_FIELD);
             assert_eq!(card.subsections[2].values[&key].typ, "string");
-            assert!(card.subsections[0].values.contains_key(&wasm_config_key(id, "volume")));
+            assert!(card.subsections[0]
+                .values
+                .contains_key(&wasm_config_key(id, "volume")));
         }
         let ids = crate::web::render_config_ids(&config);
         let html = crate::web::render_config_values(&config);
@@ -1289,7 +1515,11 @@ mod pairing_config_layout_tests {
             assert_eq!(html.matches(format!("id=\"{key}\"").as_str()).count(), 1);
             assert!(html.contains(format!(r#"<input type="text" id="{key}""#).as_str()));
             assert!(!html.contains("Save pairing"));
-            assert!(config.to_flat_config_data().titles.iter().any(|s| s.values.contains_key(&key)));
+            assert!(config
+                .to_flat_config_data()
+                .titles
+                .iter()
+                .any(|s| s.values.contains_key(&key)));
         }
     }
 
@@ -1299,7 +1529,11 @@ mod pairing_config_layout_tests {
         append_script_config_sections(
             &mut config,
             "service_only",
-            vec![section("Old pairing title", crate::app_services::PAIRING_FIELD, "string")],
+            vec![section(
+                "Old pairing title",
+                crate::app_services::PAIRING_FIELD,
+                "string",
+            )],
         );
         append_script_config_sections(
             &mut config,

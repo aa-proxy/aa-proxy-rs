@@ -497,7 +497,12 @@ fn logging_init(config: &AppConfig) {
     let debug = config.debug;
     let disable_console_debug = config.disable_console_debug;
     let log_path = &config.logfile;
-    aa_proxy_rs::log_buffer::init(config.log_buffer_kib, config.log_buffer_entries, config.log_ram_only, config.log_console_enabled);
+    aa_proxy_rs::log_buffer::init(
+        config.log_buffer_kib,
+        config.log_buffer_entries,
+        config.log_ram_only,
+        config.log_console_enabled,
+    );
 
     let conf = ConfigBuilder::new()
         .set_time_format_custom(format_description!(
@@ -526,27 +531,35 @@ fn logging_init(config: &AppConfig) {
         TerminalMode::Mixed,
         ColorChoice::Auto,
     );
-    if config.log_console_enabled { loggers.push(console_logger); }
-    let ring_conf = ConfigBuilder::new().set_time_format_custom(format_description!(
-        "[year]-[month]-[day], [hour]:[minute]:[second].[subsecond digits:3]"
-    )).set_write_log_enable_colors(false).build();
-    loggers.push(WriteLogger::new(requested_level, ring_conf, aa_proxy_rs::log_buffer::RingWriter::default()));
+    if config.log_console_enabled {
+        loggers.push(console_logger);
+    }
+    let ring_conf = ConfigBuilder::new()
+        .set_time_format_custom(format_description!(
+            "[year]-[month]-[day], [hour]:[minute]:[second].[subsecond digits:3]"
+        ))
+        .set_write_log_enable_colors(false)
+        .build();
+    loggers.push(WriteLogger::new(
+        requested_level,
+        ring_conf,
+        aa_proxy_rs::log_buffer::RingWriter::default(),
+    ));
 
     let mut logfile_error: Option<String> = None;
     if !config.log_ram_only {
-    let logfile = OpenOptions::new().create(true).append(true).open(log_path);
-    match logfile {
-        Ok(logfile) => {
-            loggers.push(WriteLogger::new(requested_level, conf, logfile));
+        let logfile = OpenOptions::new().create(true).append(true).open(log_path);
+        match logfile {
+            Ok(logfile) => {
+                loggers.push(WriteLogger::new(requested_level, conf, logfile));
+            }
+            Err(e) => {
+                logfile_error = Some(format!(
+                    "Error creating/opening log file: {:?}: {:?}",
+                    log_path, e
+                ));
+            }
         }
-        Err(e) => {
-            logfile_error = Some(format!(
-                "Error creating/opening log file: {:?}: {:?}",
-                log_path, e
-            ));
-        }
-    }
-
     }
     CombinedLogger::init(loggers).expect("Cannot initialize logging subsystem");
     if logfile_error.is_some() {
@@ -1507,7 +1520,10 @@ fn main() -> Result<()> {
     }
 
     logging_init(&config);
-    crash::install_panic_handler(config.crash_dir.clone(), config.crash_handler_enabled && !config.log_ram_only);
+    crash::install_panic_handler(
+        config.crash_dir.clone(),
+        config.crash_handler_enabled && !config.log_ram_only,
+    );
     info!(
         "🛸 <b><blue>aa-proxy-rs</> is starting, build: {}, git: {}-{}",
         env!("BUILD_DATE"),
@@ -1585,7 +1601,11 @@ fn main() -> Result<()> {
     info!(
         "{} 📜 Log file path: <b><green>{}</>",
         NAME,
-        if config.log_ram_only { "RAM only (no application log file)".to_owned() } else { config.logfile.display().to_string() }
+        if config.log_ram_only {
+            "RAM only (no application log file)".to_owned()
+        } else {
+            config.logfile.display().to_string()
+        }
     );
     info!(
         "{} 💥 Panic reports: <b><green>{}</> dir=<b><green>{}</>",

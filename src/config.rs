@@ -1797,7 +1797,8 @@ impl AppConfig {
         doc["wasm_script_packet_budget_ms"] = value(self.wasm_script_packet_budget_ms as i64);
         doc["wasm_script_quarantine_on_error"] = value(self.wasm_script_quarantine_on_error);
         doc["wasm_script_skip_video_packets"] = value(self.wasm_script_skip_video_packets);
-        doc["wasm_script_packet_effect_policy"] = value(self.wasm_script_packet_effect_policy.clone());
+        doc["wasm_script_packet_effect_policy"] =
+            value(self.wasm_script_packet_effect_policy.clone());
         doc["wasm_audio_source_auto"] = value(self.wasm_audio_source_auto);
         doc["wasm_audio_source_request_focus"] = value(self.wasm_audio_source_request_focus);
 

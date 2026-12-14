@@ -836,8 +836,10 @@ pub async fn io_loop(
                 client_mac = mac_from_ipv4(ip).await.unwrap_or(None);
                 usb_connected.store(false, Ordering::Relaxed);
                 bridge_cancel = Some(cancel);
-                        #[cfg(feature = "wasm-scripting")]
-                        { app_phone_ip = Some(ip.ip()); }
+                #[cfg(feature = "wasm-scripting")]
+                {
+                    app_phone_ip = Some(ip.ip());
+                }
                 let seq = tcp_phone_connection_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 info!(
                     "{} 🧪 bt-wireless-proxy car-wifi-mitm: PHONE TCP accepted on MD listener; commit barrier seq={}",

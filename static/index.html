@@ -280,8 +280,8 @@
       <section id="console-page" class="dashboard-page tools-page" aria-label="Console Logs" hidden>
         <h2>Console Logs</h2>
         <p>Live process logs, bounded RAM history. Use a trusted admin connection.</p>
-        <div role="group"><button type="button" id="console-start">Start / reconnect</button><button type="button" id="console-pause" class="secondary">Pause</button><button type="button" id="console-export" class="secondary">Download text</button></div>
-        <label for="console-filter">Filter visible lines</label><input id="console-filter" type="search" placeholder="e.g. wasm, WARN, error">
+        <div role="group"><button type="button" id="console-start" class="secondary" aria-pressed="false">Start / reconnect</button><button type="button" id="console-pause" aria-pressed="true">Pause</button><button type="button" id="console-export" class="secondary">Download text</button></div>
+        <label for="console-filter">Filter visible lines</label><input id="console-filter" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. wasm, WARN, error" style="width:min(100%,28rem);padding-inline:12px">
         <label><input type="checkbox" id="console-follow" checked> Follow tail</label>
         <small id="console-status" role="status">Paused</small>
         <pre id="console-output" tabindex="0" style="height:65vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;font-size:0.8rem"></pre>

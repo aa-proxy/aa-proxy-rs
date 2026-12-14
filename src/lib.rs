@@ -1,7 +1,7 @@
 pub mod album_art_inject;
+pub mod aoa;
 #[cfg(feature = "wasm-scripting")]
 mod app_services;
-pub mod aoa;
 pub mod bluetooth;
 pub mod bt_helper;
 pub mod bt_real_hu_passthrough;
@@ -15,8 +15,6 @@ pub mod companion_protocol;
 pub mod config;
 pub mod config_types;
 pub mod crash;
-pub mod log_buffer;
-mod log_web;
 pub mod cvi_codec;
 pub mod device_info;
 pub mod display;
@@ -31,6 +29,8 @@ pub mod io_tokio;
 #[cfg(feature = "io-uring")]
 pub mod io_uring;
 pub mod led;
+pub mod log_buffer;
+mod log_web;
 pub mod map_album_art;
 pub mod map_album_art_h264;
 pub mod media_tap;

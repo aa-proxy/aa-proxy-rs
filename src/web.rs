@@ -207,7 +207,12 @@ pub fn app(state: Arc<AppState>) -> Router {
         )
         .route("/map-album-art-status", get(map_album_art_status_handler))
         .route("/download", get(download_handler))
-        .route("/audio-source-test", get(audio_source_status).post(audio_source_start).delete(audio_source_stop))
+        .route(
+            "/audio-source-test",
+            get(audio_source_status)
+                .post(audio_source_start)
+                .delete(audio_source_stop),
+        )
         .route("/logs", get(crate::log_web::snapshot))
         .route("/logs/stream", get(crate::log_web::stream))
         .route("/logs/export", get(crate::log_web::export))
@@ -1173,7 +1178,9 @@ async fn download_handler(
         header.set_size(logs.len() as u64);
         header.set_mode(0o600);
         header.set_cksum();
-        if let Err(err) = tar_builder.append_data(&mut header, "aa-proxy-console.txt", logs.as_bytes()) {
+        if let Err(err) =
+            tar_builder.append_data(&mut header, "aa-proxy-console.txt", logs.as_bytes())
+        {
             warn!("[logs] failed to include RAM history: {}", err);
         }
 
@@ -2028,26 +2035,45 @@ pub async fn version_handler() -> impl IntoResponse {
 
 async fn audio_source_status() -> impl IntoResponse {
     #[cfg(feature = "wasm-scripting")]
-    { return Json(crate::mitm::audio_source_test::status()); }
+    {
+        return Json(crate::mitm::audio_source_test::status());
+    }
     #[cfg(not(feature = "wasm-scripting"))]
-    { Json(json!({"state":"unavailable","ready":false})) }
+    {
+        Json(json!({"state":"unavailable","ready":false}))
+    }
 }
 #[derive(Deserialize)]
-struct AudioSourceTestRequest { mode: String, seconds: u64 }
+struct AudioSourceTestRequest {
+    mode: String,
+    seconds: u64,
+}
 async fn audio_source_start(Json(request): Json<AudioSourceTestRequest>) -> impl IntoResponse {
     #[cfg(feature = "wasm-scripting")]
-    { match crate::mitm::audio_source_test::request(&request.mode, request.seconds) {
-        Ok(value) => return (StatusCode::ACCEPTED, Json(value)),
-        Err(reason) => return (StatusCode::CONFLICT, Json(json!({"error":reason}))),
-    }}
+    {
+        match crate::mitm::audio_source_test::request(&request.mode, request.seconds) {
+            Ok(value) => return (StatusCode::ACCEPTED, Json(value)),
+            Err(reason) => return (StatusCode::CONFLICT, Json(json!({"error":reason}))),
+        }
+    }
     #[cfg(not(feature = "wasm-scripting"))]
-    { let _ = request; (StatusCode::NOT_IMPLEMENTED, Json(json!({"error":"wasm-scripting disabled"}))) }
+    {
+        let _ = request;
+        (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({"error":"wasm-scripting disabled"})),
+        )
+    }
 }
 async fn audio_source_stop() -> impl IntoResponse {
     #[cfg(feature = "wasm-scripting")]
-    { return Json(crate::mitm::audio_source_test::cancel()); }
+    {
+        return Json(crate::mitm::audio_source_test::cancel());
+    }
     #[cfg(not(feature = "wasm-scripting"))]
-    { Json(json!({"accepted":false})) }
+    {
+        Json(json!({"accepted":false}))
+    }
 }
 
 async fn logo_handler() -> impl IntoResponse {
@@ -2508,7 +2534,10 @@ async fn update_config_entry(
                 if pairing {
                     info!("{} WASM pairing updated: {}", NAME, entry.key);
                 } else {
-                    info!("{} WASM config entry updated: {} = {}", NAME, entry.key, entry.value);
+                    info!(
+                        "{} WASM config entry updated: {} = {}",
+                        NAME, entry.key, entry.value
+                    );
                 }
                 (
                     StatusCode::OK,
@@ -2603,7 +2632,9 @@ async fn update_config_entry(
 
     match AppConfig::load(config_path) {
         Ok(new_cfg) => {
-            crash::set_crash_handler_enabled(new_cfg.crash_handler_enabled && !crate::log_buffer::ram_only());
+            crash::set_crash_handler_enabled(
+                new_cfg.crash_handler_enabled && !crate::log_buffer::ram_only(),
+            );
             crash::set_crash_dir(new_cfg.crash_dir.clone());
             *cfg = new_cfg;
             info!(
@@ -2708,7 +2739,9 @@ async fn set_config(
     };
 
     {
-        crash::set_crash_handler_enabled(new_cfg.crash_handler_enabled && !crate::log_buffer::ram_only());
+        crash::set_crash_handler_enabled(
+            new_cfg.crash_handler_enabled && !crate::log_buffer::ram_only(),
+        );
         crash::set_crash_dir(new_cfg.crash_dir.clone());
         let mut cfg = state.config.write().await;
         *cfg = new_cfg.clone();
@@ -2822,7 +2855,9 @@ async fn run_wasm_ws_hooks(
         return Ok(None);
     }
     for script in loaded {
-        if script.engine.runtime_quarantined() { continue; }
+        if script.engine.runtime_quarantined() {
+            continue;
+        }
         match script
             .engine
             .ws_script_handler(topic.clone(), payload.clone())
