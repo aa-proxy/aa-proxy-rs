@@ -380,6 +380,7 @@ async fn run_wasm_vec_topic_hooks(
     payload: String,
     runtime: VecTopicEventRuntime,
 ) -> Result<Option<bool>> {
+    if payload.starts_with("ui:") || payload.starts_with("@ui/") { return Ok(Some(false)); }
     let Some(registry) = runtime.script_registry else {
         return Ok(None);
     };

@@ -140,6 +140,7 @@ async fn process(
             && key_for(engine.script_id()).await.as_deref() == Some(s.key.as_slice()),
         "pairing changed"
     );
+    let mut close = false;
     let response = if !s.authenticated {
         anyhow::ensure!(
             same(
@@ -165,7 +166,10 @@ async fn process(
         );
         let command = String::from_utf8(hex::decode(fields[2])?)?;
         anyhow::ensure!(!command.is_empty(), "empty command");
-        let reply = if command.starts_with("@cfg/") {
+        let reply = if command == "@ui/close" {
+            close = true;
+            "{\"ok\":true}".to_owned()
+        } else if command.starts_with("@cfg/") {
             s.config.handle(&engine, &command).await
         } else {
             anyhow::ensure!(command.len() <= MAX_COMMAND, "invalid command length");
@@ -186,9 +190,35 @@ async fn process(
         format!("{body} {}", mac(&s.key, &format!("{} {body}", s.context)))
     };
     s.expires = Instant::now() + IDLE;
-    sessions.insert(id.clone(), s);
+    if !close { sessions.insert(id.clone(), s); }
     Ok(FrameReply {
         session: id,
         frame: response,
     })
+}
+
+
+/// Discovery exposes registration metadata only. A key is required for UI descriptions/actions.
+pub(crate) async fn ui_registrations(
+    State(state): State<Arc<crate::web::AppState>>,
+) -> Json<serde_json::Value> {
+    let mut services = Vec::new();
+    if let Some(registry) = state.script_registry.as_deref() {
+        let scripts = registry.list_scripts();
+        let mut counts = HashMap::new();
+        for script in &scripts {
+            if let Some(r) = script.engine.app_registration() {
+                *counts.entry(r.port).or_insert(0usize) += 1;
+            }
+        }
+        for script in scripts {
+            if let Some(r) = script.engine.app_registration() {
+                if counts.get(&r.port) != Some(&1) || script.engine.runtime_quarantined()
+                    || key_for(script.engine.script_id()).await.is_none() { continue; }
+                services.push(serde_json::json!({"id":script.engine.script_id(),"port":r.port,"topic":r.topic}));
+                if services.len() >= 32 { break; }
+            }
+        }
+    }
+    Json(serde_json::json!({"ui_version":1,"services":services}))
 }
