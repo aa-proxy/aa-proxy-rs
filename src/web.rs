@@ -300,6 +300,10 @@ pub fn app(state: Arc<AppState>) -> Router {
     let router = wasm_hooks_web::routes(router)
         .route("/ws/app-services", get(crate::app_services::direct_ws))
         .route(
+            "/app-services/registrations",
+            get(crate::app_services::ui_registrations),
+        )
+        .route(
             "/app-services/frame",
             post(crate::app_services::rest_frame)
                 .layer(axum::extract::DefaultBodyLimit::max(36 * 1024)),

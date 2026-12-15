@@ -198,3 +198,34 @@ async fn process(
         frame: response,
     })
 }
+
+/// Discovery exposes registration metadata only. A key is required for UI descriptions/actions.
+pub(crate) async fn ui_registrations(
+    State(state): State<Arc<crate::web::AppState>>,
+) -> Json<serde_json::Value> {
+    let mut services = Vec::new();
+    if let Some(registry) = state.script_registry.as_deref() {
+        let scripts = registry.list_scripts();
+        let mut counts = HashMap::new();
+        for script in &scripts {
+            if let Some(r) = script.engine.app_registration() {
+                *counts.entry(r.port).or_insert(0usize) += 1;
+            }
+        }
+        for script in scripts {
+            if let Some(r) = script.engine.app_registration() {
+                if counts.get(&r.port) != Some(&1)
+                    || script.engine.runtime_quarantined()
+                    || key_for(script.engine.script_id()).await.is_none()
+                {
+                    continue;
+                }
+                services.push(serde_json::json!({"id":script.engine.script_id(),"port":r.port,"topic":r.topic}));
+                if services.len() >= 32 {
+                    break;
+                }
+            }
+        }
+    }
+    Json(serde_json::json!({"ui_version":1,"services":services}))
+}
