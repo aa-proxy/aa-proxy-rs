@@ -744,12 +744,14 @@ separately from `wasm-config.toml`, under `/etc/aa-proxy-rs/app-keys/`. The
 field is blank after a successful save and on reload. Use a trusted local
 admin connection.
 
-The app connects with a mutual HMAC-SHA256 handshake: the proxy connects to
-the phone (reverse TCP, port 24120-24151, during an Android Auto session in
-MITM mode) or the app opens the `/ws/app-services` WebSocket. HMAC
-authenticates the messages, it does not encrypt them. For DHU lab setups with
-`aa_server_tcp_addr`, the reverse connection additionally needs
-`app_services_direct_tcp_enabled`, `developer_mode` and `dhu`.
+The app connects with a mutual HMAC-SHA256 handshake over one of these
+transports: the proxy connects to the phone (reverse TCP, port 24120-24151,
+during an Android Auto session in MITM mode), the app opens the
+`/ws/app-services` WebSocket, or it sends frames to `POST /app-services/frame`
+(also usable through the VEC REST bridge). HMAC authenticates the messages, it
+does not encrypt them. For DHU lab setups with `aa_server_tcp_addr`, the
+reverse connection additionally needs `app_services_direct_tcp_enabled`,
+`developer_mode` and `dhu`.
 
 The same card has **Allow paired configuration editing**
 (`app-config-edit-enabled`, off by default). When it is on, the paired app
