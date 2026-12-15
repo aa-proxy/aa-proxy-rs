@@ -948,10 +948,31 @@ async fn tokio_main(
         .ok();
     let mut usb = None;
     if !cfg.dhu {
+        let usb_id = |key: &str, value: &Option<String>| {
+            aa_proxy_rs::usb_functionfs::parse_usb_id(value.as_deref().unwrap_or_default())
+                .unwrap_or_else(|e| {
+                    warn!("{} {key}: {e:#}, using the default", NAME);
+                    None
+                })
+        };
+        let identity = aa_proxy_rs::usb_functionfs::UsbGadgetIdentity {
+            serial: cfg.usb_gadget_serial.clone(),
+            manufacturer: cfg.usb_gadget_manufacturer.clone(),
+            product: cfg.usb_gadget_product.clone(),
+            mtp_vendor_id: usb_id("usb_gadget_mtp_vendor_id", &cfg.usb_gadget_mtp_vendor_id),
+            mtp_product_id: usb_id("usb_gadget_mtp_product_id", &cfg.usb_gadget_mtp_product_id),
+        };
+        if !cfg.legacy && (identity.mtp_vendor_id.is_some() || identity.mtp_product_id.is_some()) {
+            warn!(
+                "{} usb_gadget_mtp_vendor_id/usb_gadget_mtp_product_id only apply in legacy USB mode",
+                NAME
+            );
+        }
         usb = Some(FfsGadget::new(
             cfg.legacy,
             cfg.udc.clone(),
             cfg.usb_stick.clone(),
+            &identity,
         ));
     }
 

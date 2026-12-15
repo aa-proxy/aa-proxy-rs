@@ -626,6 +626,24 @@ pub struct AppConfig {
     /// (512 B) per transfer; larger values (e.g. 16384) need fewer transfers but may not work
     /// with every USB device controller. Default: 0.
     pub usb_gadget_write_transfer_bytes: usize,
+    /// USB serial number the gadget presents to the head unit. Unset: the board's serial.
+    /// Head units based on Android Automotive remember the "start Android Auto" choice per USB
+    /// device (serial + vendor id + product id); the phone's values make them start Android
+    /// Auto by itself, as for the phone on a cable.
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub usb_gadget_serial: Option<String>,
+    /// USB manufacturer string the gadget presents. Unset: "aa-proxy".
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub usb_gadget_manufacturer: Option<String>,
+    /// USB product string the gadget presents. Unset: "aa-proxy (<board model>)".
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub usb_gadget_product: Option<String>,
+    /// Legacy USB mode: vendor id (hex, e.g. 18d1) of the MTP stage gadget. Unset: 18d1.
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub usb_gadget_mtp_vendor_id: Option<String>,
+    /// Legacy USB mode: product id (hex, e.g. 4ee7) of the MTP stage gadget. Unset: 4ee1.
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub usb_gadget_mtp_product_id: Option<String>,
     pub quick_reconnect: bool,
     pub bt_poweroff: bool,
     pub connect: BluetoothAddressList,
@@ -715,6 +733,8 @@ pub struct AppConfig {
     /// TLS backend used for MITM: "rustls" (default) or "openssl".
     /// rustls suits modern head units. Use "openssl" for legacy head units that
     /// only offer suites rustls does not implement, e.g. TLS_RSA_WITH_AES_128_CBC_SHA.
+    /// "openssl" needs a build with the `openssl-backend` cargo feature (on by
+    /// default). Without it, rustls is used and a warning is logged at startup.
     pub tls_backend: String,
     pub dpi: u16,
     pub audio_max_unacked: u8,
@@ -1203,6 +1223,11 @@ impl Default for AppConfig {
             usb_gadget_accessory_start_wait_secs: 6,
             usb_gadget_enable_wait_secs: 5,
             usb_gadget_write_transfer_bytes: 0,
+            usb_gadget_serial: None,
+            usb_gadget_manufacturer: None,
+            usb_gadget_product: None,
+            usb_gadget_mtp_vendor_id: None,
+            usb_gadget_mtp_product_id: None,
             quick_reconnect: false,
             bt_poweroff: false,
             connect: BluetoothAddressList::default(),
@@ -1607,6 +1632,18 @@ impl AppConfig {
             value(self.usb_gadget_accessory_start_wait_secs as i64);
         doc["usb_gadget_enable_wait_secs"] = value(self.usb_gadget_enable_wait_secs as i64);
         doc["usb_gadget_write_transfer_bytes"] = value(self.usb_gadget_write_transfer_bytes as i64);
+        // Written also when unset (as ""), so clearing an option in the UI removes the old value.
+        doc["usb_gadget_serial"] = value(self.usb_gadget_serial.as_deref().unwrap_or_default());
+        doc["usb_gadget_manufacturer"] =
+            value(self.usb_gadget_manufacturer.as_deref().unwrap_or_default());
+        doc["usb_gadget_product"] = value(self.usb_gadget_product.as_deref().unwrap_or_default());
+        doc["usb_gadget_mtp_vendor_id"] =
+            value(self.usb_gadget_mtp_vendor_id.as_deref().unwrap_or_default());
+        doc["usb_gadget_mtp_product_id"] = value(
+            self.usb_gadget_mtp_product_id
+                .as_deref()
+                .unwrap_or_default(),
+        );
         doc["quick_reconnect"] = value(self.quick_reconnect);
         doc["bt_poweroff"] = value(self.bt_poweroff);
         doc["connect"] = value(self.connect.to_string());

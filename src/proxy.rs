@@ -726,6 +726,14 @@ pub async fn io_loop(
                 NAME
             );
         } else {
+            if !cfg!(feature = "openssl-backend")
+                && config.tls_backend.trim().eq_ignore_ascii_case("openssl")
+            {
+                warn!(
+                    "{} tls_backend = \"openssl\" needs a build with the <b>openssl-backend</> feature, using rustls",
+                    NAME
+                );
+            }
             info!(
                 "{} 🔐 running in <b><blue>MITM</> mode (TLS backend: <b><blue>{}</>)",
                 NAME,

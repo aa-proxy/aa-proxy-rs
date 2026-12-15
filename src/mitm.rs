@@ -1192,6 +1192,18 @@ fn choose_bt_sco_microphone_source(
     best.map(|(score, channel, cfg)| (channel, cfg, score))
 }
 
+#[cfg(feature = "wasm-scripting")]
+fn wasm_decision_to_packet_action(
+    decision: Decision,
+    has_replacement: bool,
+) -> Option<PacketAction> {
+    match decision {
+        Decision::Forward => None,
+        Decision::Drop if has_replacement => Some(PacketAction::SendBack),
+        Decision::Drop => Some(PacketAction::Drop),
+    }
+}
+
 #[cfg(not(feature = "wasm-scripting"))]
 async fn run_wasm_hooks(
     _proxy_type: ProxyType,
@@ -1200,7 +1212,7 @@ async fn run_wasm_hooks(
     _ctx: &mut ModifyContext,
     _cfg: &AppConfig,
     _script_registry: Option<&ScriptRegistry>,
-) -> Result<Option<bool>> {
+) -> Result<Option<PacketAction>> {
     Ok(None)
 }
 
@@ -1212,7 +1224,7 @@ async fn run_wasm_hooks(
     ctx: &mut ModifyContext,
     cfg: &AppConfig,
     script_registry: Option<&ScriptRegistry>,
-) -> Result<Option<bool>> {
+) -> Result<Option<PacketAction>> {
     let Some(registry) = script_registry else {
         return Ok(None);
     };
@@ -1312,6 +1324,7 @@ async fn run_wasm_hooks(
                     );
                     continue;
                 }
+                let has_replacement = effects.replacement.is_some();
                 if let Some(replacement) = effects.replacement {
                     apply_wasm_packet(pkt, replacement);
                 }
@@ -1322,12 +1335,20 @@ async fn run_wasm_hooks(
                     }
                 }
 
-                match decision {
-                    Decision::Forward => {}
-                    Decision::Drop => {
-                        log::info!("wasm script {} dropped packet", script.path.display());
-                        return Ok(Some(true));
+                if let Some(action) = wasm_decision_to_packet_action(decision, has_replacement) {
+                    match action {
+                        PacketAction::SendBack => {
+                            log::debug!(
+                                "wasm script {} handled packet (send-back)",
+                                script.path.display()
+                            );
+                        }
+                        PacketAction::Drop => {
+                            log::debug!("wasm script {} dropped packet", script.path.display());
+                        }
+                        PacketAction::Forward | PacketAction::Replace(_) => {}
                     }
+                    return Ok(Some(action));
                 }
             }
             Err(err) => {
@@ -1339,7 +1360,7 @@ async fn run_wasm_hooks(
         }
     }
 
-    Ok(Some(false))
+    Ok(None)
 }
 
 // Local source packets have no phone sender. Accept only a same-size PCM
@@ -2339,23 +2360,19 @@ pub async fn pkt_modify_hook(
         crate::display::observe_real_video_focus(pkt, ctx);
     }
 
-    if let Some(handled) =
+    if let Some(action) =
         run_wasm_hooks(proxy_type, flow, pkt, ctx, cfg, script_registry.as_deref()).await?
     {
-        match handled {
-            true => {
-                // Inbound pure media-key drops really must not be forwarded. Keep legacy
-                // SendBack semantics on other packets to avoid unrelated hook regressions.
-                if proxy_type == ProxyType::HeadUnit
-                    && flow == PacketFlow::FromEndpoint
-                    && crate::vehicle_data::current_pure_media_key(pkt.channel)
-                {
-                    return Ok(PacketAction::Drop);
-                }
-                return Ok(PacketAction::SendBack);
-            }
-            false => {}
+        // Preserve the local pure media-key drop safeguard while honoring upstream's
+        // explicit Drop vs SendBack distinction for other WASM packet effects.
+        if matches!(action, PacketAction::SendBack)
+            && proxy_type == ProxyType::HeadUnit
+            && flow == PacketFlow::FromEndpoint
+            && crate::vehicle_data::current_pure_media_key(pkt.channel)
+        {
+            return Ok(PacketAction::Drop);
         }
+        return Ok(action);
     }
 
     // HU button interception (only active when a handler command is configured)
@@ -5395,5 +5412,26 @@ mod tests {
             None
         );
         assert!(!ctx.media_fragments.contains_key(&0x21));
+    }
+
+    #[cfg(feature = "wasm-scripting")]
+    #[test]
+    fn wasm_decision_maps_drop_and_sendback_by_replacement() {
+        assert!(matches!(
+            wasm_decision_to_packet_action(Decision::Forward, false),
+            None
+        ));
+        assert!(matches!(
+            wasm_decision_to_packet_action(Decision::Forward, true),
+            None
+        ));
+        assert!(matches!(
+            wasm_decision_to_packet_action(Decision::Drop, true),
+            Some(PacketAction::SendBack)
+        ));
+        assert!(matches!(
+            wasm_decision_to_packet_action(Decision::Drop, false),
+            Some(PacketAction::Drop)
+        ));
     }
 }
