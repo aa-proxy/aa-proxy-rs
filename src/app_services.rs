@@ -18,6 +18,14 @@ use tokio_util::sync::CancellationToken;
 
 const KEY_DIR: &str = "/etc/aa-proxy-rs/app-keys";
 pub(crate) const PAIRING_FIELD: &str = "app-pairing-key";
+pub(crate) const CONFIG_EDIT_FIELD: &str = "app-config-edit-enabled";
+pub(crate) fn reserved_config(name: &str) -> bool {
+    name == PAIRING_FIELD || name == CONFIG_EDIT_FIELD
+}
+#[path = "app_config_edit.rs"]
+mod app_config_edit;
+use app_config_edit::ConfigSession;
+const MAX_CONFIG_COMMAND: usize = 8192;
 pub(crate) fn is_pairing_config(full_key: &str) -> bool {
     crate::wasm_config::parse_wasm_config_key(full_key)
         .is_some_and(|(_, name)| name == PAIRING_FIELD)
@@ -264,6 +272,7 @@ async fn connect_once(
         r.port
     );
     let mut seq = 1u64;
+    let mut config_session = ConfigSession::default();
     loop {
         let req = timeout(Duration::from_secs(15), line(&mut s)).await??;
         let fields: Vec<&str> = req.split(' ').collect();
@@ -271,7 +280,7 @@ async fn connect_once(
             fields.len() == 4
                 && fields[0] == "REQ"
                 && fields[1].parse::<u64>().ok() == Some(seq)
-                && fields[2].len() <= MAX_COMMAND * 2,
+                && fields[2].len() <= MAX_CONFIG_COMMAND * 2,
             "invalid request"
         );
         let body = format!("REQ {} {}", fields[1], fields[2]);
@@ -291,9 +300,14 @@ async fn connect_once(
         );
         // Route only to the declaring script, not the global WS broadcast.
         // Deliberately discard packet effects from this command transport.
-        let reply = match engine.ws_script_handler(r.topic.clone(), command).await {
-            Ok((reply, _)) if !reply.is_empty() && reply.len() <= MAX_REPLY => reply,
-            _ => "{\"error\":\"app command failed\"}".into(),
+        let reply = if command.starts_with("@cfg/") {
+            config_session.handle(engine, &command).await
+        } else {
+            anyhow::ensure!(command.len() <= MAX_COMMAND, "invalid command length");
+            match engine.ws_script_handler(r.topic.clone(), command).await {
+                Ok((reply, _)) if !reply.is_empty() && reply.len() <= MAX_REPLY => reply,
+                _ => "{\"error\":\"app command failed\"}".into(),
+            }
         };
         let body = format!("RES {seq} {}", hex::encode(reply));
         write(
@@ -367,6 +381,167 @@ pub(crate) async fn run(registry: Arc<ScriptRegistry>, ip: IpAddr, cancel: Cance
         tokio::select! {_ = cancel.cancelled()=>break,_ = sleep(Duration::from_secs(2))=>{}}
     }
 }
+// Direct app transport: same module-scoped authority as reverse TCP, but
+// independent of Android Auto's network path (including DHU and emulator).
+// A distinct transcript domain prevents cross-transport replay.
+static DIRECT_CLIENTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+pub(crate) async fn direct_ws(
+    ws: axum::extract::ws::WebSocketUpgrade,
+    axum::extract::State(state): axum::extract::State<Arc<crate::web::AppState>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(registry) = state.script_registry.clone() else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(permit) = DIRECT_CLIENTS.try_acquire() else {
+        return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    ws.max_message_size(MAX_LINE)
+        .max_frame_size(MAX_LINE)
+        .on_upgrade(move |mut socket| async move {
+            let _permit = permit;
+            // Never log frames, passwords, or authentication proofs.
+            let _ = direct_session(&mut socket, registry).await;
+            let _ = timeout(Duration::from_secs(1), socket.close()).await;
+        })
+}
+
+async fn direct_read(s: &mut axum::extract::ws::WebSocket, seconds: u64) -> anyhow::Result<String> {
+    use axum::extract::ws::Message;
+    timeout(Duration::from_secs(seconds), async {
+        loop {
+            match s.recv().await {
+                Some(Ok(Message::Text(v))) => {
+                    anyhow::ensure!(
+                        v.len() <= MAX_LINE && v.bytes().all(|b| (32..=126).contains(&b)),
+                        "invalid frame"
+                    );
+                    return Ok(v);
+                }
+                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
+                _ => anyhow::bail!("closed or invalid frame"),
+            }
+        }
+    })
+    .await?
+}
+
+async fn direct_write(s: &mut axum::extract::ws::WebSocket, v: String) -> anyhow::Result<()> {
+    timeout(
+        Duration::from_secs(4),
+        s.send(axum::extract::ws::Message::Text(v)),
+    )
+    .await??;
+    Ok(())
+}
+
+async fn direct_session(
+    s: &mut axum::extract::ws::WebSocket,
+    registry: Arc<ScriptRegistry>,
+) -> anyhow::Result<()> {
+    let hello = direct_read(s, 4).await?;
+    let fields: Vec<&str> = hello.split(' ').collect();
+    anyhow::ensure!(
+        fields.len() == 4 && fields[0] == "HELLO" && valid_nonce(fields[3]),
+        "invalid hello"
+    );
+    let registration = Registration::new(fields[1].parse()?, fields[2].into())
+        .ok_or_else(|| anyhow::anyhow!("invalid registration"))?;
+    // Reject ambiguous service declarations (including port collisions).
+    let mut matches = registry.list_scripts().into_iter().filter(|v| {
+        v.engine
+            .app_registration()
+            .is_some_and(|r| r.port == registration.port)
+    });
+    let engine = matches
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("service unavailable"))?
+        .engine;
+    anyhow::ensure!(
+        matches.next().is_none()
+            && engine.app_registration().as_ref() == Some(&registration)
+            && !engine.runtime_quarantined(),
+        "service unavailable"
+    );
+    let key = key_for(engine.script_id())
+        .await
+        .ok_or_else(|| anyhow::anyhow!("not paired"))?;
+    let host = uuid::Uuid::new_v4().simple().to_string();
+    let ctx = format!(
+        "AAP-APP-WS-1 {} {} {} {}",
+        registration.port, registration.topic, fields[3], host
+    );
+    direct_write(
+        s,
+        format!("AUTH {host} {}", mac(&key, &format!("server {ctx}"))),
+    )
+    .await?;
+    let ok = direct_read(s, 4).await?;
+    anyhow::ensure!(
+        same(&ok, &format!("OK {}", mac(&key, &format!("client {ctx}")))),
+        "authentication rejected"
+    );
+    direct_write(s, format!("READY {}", mac(&key, &format!("ready {ctx}")))).await?;
+    let mut seq = 1u64;
+    let mut config_session = ConfigSession::default();
+    loop {
+        let req = direct_read(s, 15).await?;
+        let fields: Vec<&str> = req.split(' ').collect();
+        anyhow::ensure!(
+            fields.len() == 4
+                && fields[0] == "REQ"
+                && fields[1].parse::<u64>().ok() == Some(seq)
+                && fields[2].len() <= MAX_CONFIG_COMMAND * 2,
+            "invalid request"
+        );
+        let body = format!("REQ {} {}", fields[1], fields[2]);
+        anyhow::ensure!(
+            same(fields[3], &mac(&key, &format!("{ctx} {body}"))),
+            "invalid request authentication"
+        );
+        let command = String::from_utf8(hex::decode(fields[2])?)?;
+        anyhow::ensure!(!command.is_empty(), "empty command");
+        anyhow::ensure!(
+            key_for(engine.script_id()).await.as_deref() == Some(key.as_slice()),
+            "pairing changed"
+        );
+        // Recheck exact instance and service on every request; no global WS broadcast.
+        let mut current = registry.list_scripts().into_iter().filter(|v| {
+            v.engine
+                .app_registration()
+                .is_some_and(|r| r.port == registration.port)
+        });
+        anyhow::ensure!(
+            current
+                .next()
+                .is_some_and(|v| Arc::ptr_eq(&v.engine, &engine))
+                && current.next().is_none()
+                && engine.app_registration().as_ref() == Some(&registration)
+                && !engine.runtime_quarantined(),
+            "service unavailable"
+        );
+        let reply = if command.starts_with("@cfg/") {
+            config_session.handle(&engine, &command).await
+        } else {
+            anyhow::ensure!(command.len() <= MAX_COMMAND, "invalid command length");
+            match engine
+                .ws_script_handler(registration.topic.clone(), command)
+                .await
+            {
+                Ok((reply, _)) if !reply.is_empty() && reply.len() <= MAX_REPLY => reply,
+                _ => "{\"error\":\"app command failed\"}".into(),
+            }
+        };
+        let body = format!("RES {seq} {}", hex::encode(reply));
+        direct_write(s, format!("{body} {}", mac(&key, &format!("{ctx} {body}")))).await?;
+        seq = seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("sequence exhausted"))?;
+        sleep(Duration::from_millis(80)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,7 +559,12 @@ mod tests {
         assert!(write_pairing_key(&dir, "../unsafe", &key).is_err());
         assert!(write_pairing_key(&dir, "virtualdrive", &"x".repeat(1025)).is_err());
         write_pairing_key(&dir, "virtualdrive", "short").unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("virtualdrive.key")).unwrap().trim(), hex::encode(pairing_secret("short").unwrap()));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("virtualdrive.key"))
+                .unwrap()
+                .trim(),
+            hex::encode(pairing_secret("short").unwrap())
+        );
         write_pairing_key(&dir, "virtualdrive", &key).unwrap();
         let file = dir.join("virtualdrive.key");
         assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), key);
@@ -408,7 +588,10 @@ mod tests {
     }
     #[test]
     fn text_key() {
-        assert_eq!(hex::encode(pairing_secret("Motor-Çığ 2026!").unwrap()), "25d33553cf7137073dbba7f674278b21ebc2c600777a2da6441532ed19739cab");
+        assert_eq!(
+            hex::encode(pairing_secret("Motor-Çığ 2026!").unwrap()),
+            "25d33553cf7137073dbba7f674278b21ebc2c600777a2da6441532ed19739cab"
+        );
         assert_eq!(pairing_secret(&"AB".repeat(32)).unwrap(), vec![0xab; 32]);
         assert!(pairing_secret("revoke").is_err());
         assert!(pairing_secret("").is_err());

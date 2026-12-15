@@ -297,7 +297,8 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/disconnect", post(disconnect_handler))
         .route("/aa-proxy-rs.webp", get(logo_handler));
     #[cfg(feature = "wasm-scripting")]
-    let router = wasm_hooks_web::routes(router);
+    let router = wasm_hooks_web::routes(router)
+        .route("/ws/app-services", get(crate::app_services::direct_ws));
     router.with_state(state)
 }
 

@@ -400,7 +400,7 @@ impl host::Host for ScriptState {
     }
 
     fn get_config(&mut self, name: String) -> Option<String> {
-        if name == crate::app_services::PAIRING_FIELD {
+        if crate::app_services::reserved_config(&name) {
             return None;
         }
         self.effects
@@ -755,7 +755,7 @@ impl WasmScriptEngine {
         for section in &mut sections {
             section
                 .values
-                .retain(|entry| entry.name != crate::app_services::PAIRING_FIELD);
+                .retain(|entry| !crate::app_services::reserved_config(&entry.name));
         }
         for section in &sections {
             for entry in &section.values {
@@ -786,10 +786,81 @@ impl WasmScriptEngine {
                         if configured { "Pairing key configured." } else { "Not paired." }),
                     default_value: String::new(),
                     values: None,
+                }, CustomConfigEntry {
+                    name: crate::app_services::CONFIG_EDIT_FIELD.into(),
+                    typ: "boolean".into(),
+                    description: "Allow paired configuration editing: the authenticated app can read and change this module's declared settings. Enable only for a trusted app; use while parked. Does not grant global proxy or pairing administration.".into(),
+                    default_value: "false".into(),
+                    values: None,
                 }],
             });
         }
         Ok(sections)
+    }
+
+    pub(crate) fn paired_config_allowed(&self) -> bool {
+        self.app_registration().is_some()
+            && !self.runtime_quarantined()
+            && self
+                .script_parameters
+                .wasm_config_store
+                .get_json(&self.script_id, crate::app_services::CONFIG_EDIT_FIELD)
+                .and_then(|v| v.as_bool())
+                == Some(true)
+    }
+
+    pub(crate) async fn paired_config_schema(&self) -> Result<Vec<CustomConfigSection>> {
+        anyhow::ensure!(
+            self.paired_config_allowed(),
+            "Paired config editing is disabled in the dashboard"
+        );
+        let mut sections = self.custom_configs().await?;
+        for section in &mut sections {
+            section
+                .values
+                .retain(|e| !crate::app_services::reserved_config(&e.name));
+        }
+        Ok(sections)
+    }
+
+    pub(crate) fn paired_config_value(&self, entry: &CustomConfigEntry) -> Value {
+        self.script_parameters
+            .wasm_config_store
+            .get_json(&self.script_id, &entry.name)
+            .unwrap_or_else(|| parse_config_value(&entry.typ, &entry.default_value))
+    }
+
+    pub(crate) async fn paired_config_commit(
+        &self,
+        changes: Vec<(String, Value, Value)>,
+    ) -> Result<Value> {
+        anyhow::ensure!(
+            self.paired_config_allowed(),
+            "Paired config editing is disabled"
+        );
+        let store = self.script_parameters.wasm_config_store.clone();
+        let id = self.script_id.clone();
+        let pending = changes.clone();
+        // Disk work is off the async worker. The store lock serializes this with dashboard writes.
+        tokio::task::spawn_blocking(move || store.compare_and_save(&id, &pending)).await??;
+        let mut applied = 0;
+        for (name, expected, value) in &changes {
+            if expected == value {
+                continue;
+            }
+            if !self.paired_config_allowed()
+                || self
+                    .on_config_changed(name.clone(), value.clone())
+                    .await
+                    .is_err()
+            {
+                return Ok(
+                    serde_json::json!({"saved":true,"applied":applied,"warning":"Saved to disk; runtime application incomplete. Check dashboard and reload the hook while parked."}),
+                );
+            }
+            applied += 1;
+        }
+        Ok(serde_json::json!({"saved":true,"applied":applied}))
     }
 
     pub async fn on_config_changed(&self, name: String, value: Value) -> Result<()> {
@@ -1283,6 +1354,21 @@ impl ScriptRegistry {
             .find(|script| script.engine.script_id() == script_id.as_str())
             .with_context(|| format!("unknown wasm script config namespace: {script_id}"))?;
 
+        if name == crate::app_services::CONFIG_EDIT_FIELD {
+            anyhow::ensure!(value.is_boolean(), "config edit permission must be boolean");
+            if script.engine.app_registration().is_none() {
+                script.engine.custom_configs().await?;
+            }
+            anyhow::ensure!(
+                script.engine.app_registration().is_some(),
+                "script has no registered app service"
+            );
+            return script
+                .engine
+                .script_parameters
+                .wasm_config_store
+                .set_json(&script_id, &name, value);
+        }
         if name == crate::app_services::PAIRING_FIELD {
             let raw = value
                 .as_str()

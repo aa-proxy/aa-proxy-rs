@@ -87,6 +87,41 @@ impl WasmConfigStore {
         self.save_locked(&values)
     }
 
+    pub(crate) fn compare_and_save(
+        &self,
+        script_id: &str,
+        changes: &[(String, Value, Value)],
+    ) -> Result<()> {
+        let mut values = self.values.write().expect("wasm config lock poisoned");
+        let existing = values
+            .get(script_id)
+            .context("Module configuration unavailable")?;
+        anyhow::ensure!(
+            existing.get(crate::app_services::CONFIG_EDIT_FIELD) == Some(&Value::Bool(true)),
+            "Paired config editing is disabled"
+        );
+        for (name, expected, _) in changes {
+            anyhow::ensure!(
+                !crate::app_services::reserved_config(name),
+                "Reserved setting"
+            );
+            anyhow::ensure!(
+                existing.get(name) == Some(expected),
+                "Settings changed elsewhere; reload before saving"
+            );
+        }
+        let mut next = values.clone();
+        let target = next
+            .get_mut(script_id)
+            .context("Module configuration unavailable")?;
+        for (name, _, value) in changes {
+            target.insert(name.clone(), value.clone());
+        }
+        self.save_locked(&next)?;
+        *values = next;
+        Ok(())
+    }
+
     fn save_locked(&self, values: &IndexMap<String, IndexMap<String, Value>>) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).with_context(|| {
@@ -106,8 +141,29 @@ impl WasmConfigStore {
             doc[script_id.as_str()] = Item::Table(table);
         }
 
-        fs::write(&self.path, doc.to_string())
-            .with_context(|| format!("[wasm] writing wasm config file {}", self.path.display()))
+        // Replace atomically so a failed write cannot truncate the previous configuration.
+        let temp = self
+            .path
+            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+        let result = (|| -> Result<()> {
+            use std::io::Write;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp)?;
+            file.write_all(doc.to_string().as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&temp, &self.path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result.with_context(|| format!("[wasm] writing wasm config file {}", self.path.display()))
     }
 }
 
