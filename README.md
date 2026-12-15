@@ -771,6 +771,10 @@ does not encrypt them. For DHU lab setups with `aa_server_tcp_addr`, the
 reverse connection additionally needs `app_services_direct_tcp_enabled`,
 `developer_mode` and `dhu`.
 
+Payloads starting with `ui:` or `@ui/` sent through `/ws` or VEC topic events
+are not passed to the hooks: such commands are reserved for the paired app
+and reach a hook only through this authenticated channel.
+
 The same card has **Allow paired configuration editing**
 (`app-config-edit-enabled`, off by default). When it is on, the paired app
 can read and change the settings declared by this hook (not the global proxy

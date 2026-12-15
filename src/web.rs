@@ -2844,6 +2844,9 @@ async fn run_wasm_ws_hooks(
     payload: String,
     state: Arc<AppState>,
 ) -> Result<Option<String>> {
+    if payload.starts_with("ui:") || payload.starts_with("@ui/") {
+        return Ok(None);
+    }
     // Battery is a reserved input topic. Only the process-wide collector
     // consumes it; per-client hooks must not republish it.
     if crate::script_wasm::is_telemetry_topic(&topic) {
