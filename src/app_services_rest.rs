@@ -190,13 +190,14 @@ async fn process(
         format!("{body} {}", mac(&s.key, &format!("{} {body}", s.context)))
     };
     s.expires = Instant::now() + IDLE;
-    if !close { sessions.insert(id.clone(), s); }
+    if !close {
+        sessions.insert(id.clone(), s);
+    }
     Ok(FrameReply {
         session: id,
         frame: response,
     })
 }
-
 
 /// Discovery exposes registration metadata only. A key is required for UI descriptions/actions.
 pub(crate) async fn ui_registrations(
@@ -213,10 +214,16 @@ pub(crate) async fn ui_registrations(
         }
         for script in scripts {
             if let Some(r) = script.engine.app_registration() {
-                if counts.get(&r.port) != Some(&1) || script.engine.runtime_quarantined()
-                    || key_for(script.engine.script_id()).await.is_none() { continue; }
+                if counts.get(&r.port) != Some(&1)
+                    || script.engine.runtime_quarantined()
+                    || key_for(script.engine.script_id()).await.is_none()
+                {
+                    continue;
+                }
                 services.push(serde_json::json!({"id":script.engine.script_id(),"port":r.port,"topic":r.topic}));
-                if services.len() >= 32 { break; }
+                if services.len() >= 32 {
+                    break;
+                }
             }
         }
     }

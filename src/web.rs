@@ -299,7 +299,10 @@ pub fn app(state: Arc<AppState>) -> Router {
     #[cfg(feature = "wasm-scripting")]
     let router = wasm_hooks_web::routes(router)
         .route("/ws/app-services", get(crate::app_services::direct_ws))
-        .route("/app-services/registrations", get(crate::app_services::ui_registrations))
+        .route(
+            "/app-services/registrations",
+            get(crate::app_services::ui_registrations),
+        )
         .route(
             "/app-services/frame",
             post(crate::app_services::rest_frame)
@@ -2845,7 +2848,9 @@ async fn run_wasm_ws_hooks(
     payload: String,
     state: Arc<AppState>,
 ) -> Result<Option<String>> {
-    if payload.starts_with("ui:") || payload.starts_with("@ui/") { return Ok(None); }
+    if payload.starts_with("ui:") || payload.starts_with("@ui/") {
+        return Ok(None);
+    }
     // Battery is a reserved input topic. Only the process-wide collector
     // consumes it; per-client hooks must not republish it.
     if crate::script_wasm::is_telemetry_topic(&topic) {
