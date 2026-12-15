@@ -174,7 +174,8 @@ Using the web interface, you can configure all settings that are also available 
 
 ![Webserver preview](images/webserver.png)
 
-You can also download logs with a single click.
+You can also download logs with a single click. The **Console Logs** page shows
+the recent log lines live, see [Console logs](#console-logs).
 
 ## MITM mode
 Man-in-the-middle mode support has been added recently. This is the mode which allows to change the data passed between the HU and the phone.
@@ -403,6 +404,8 @@ By default, the application logs to the file:
 This log can be useful for troubleshooting and diagnosing issues.
 
 You can easily download the log file via the [embedded web interface](#embedded-web-interface).
+The log archive also contains `aa-proxy-console.txt`, the recent lines kept in
+RAM, see [Console logs](#console-logs).
 
 ### Head units that ask the driver first (e.g. Ford SYNC 3)
 Some head units, like the Ford SYNC 3, show a prompt such as "Enable Android Auto?" when the USB
@@ -701,6 +704,21 @@ build dependencies (e.g. OpenSSL development files) as aa-proxy-rs itself.
 - https://github.com/gamelaster/opengal_proxy
 - https://github.com/tomasz-grobelny/AACS
 
+## Console logs
+
+The **Console Logs** page of the dashboard shows the most recent log lines,
+live, with filtering, follow tail and a text download. The lines are kept in
+a bounded buffer in RAM (`log_buffer_kib`, 1024 KiB by default, and
+`log_buffer_entries`, 2000 by default); the oldest lines are dropped first.
+The same history is available as `GET /logs?after=<seq>&limit=<n>` (polling),
+`GET /logs/stream` (server-sent events) and `GET /logs/export` (text).
+
+`log_ram_only` (off by default) stops writing the `logfile` and the panic
+reports in `crash_dir`, so nothing is written to storage by the application;
+the RAM history and the console remain. `log_console_enabled` (on by default)
+controls the output to stdout/stderr. These options apply after a restart of
+aa-proxy-rs.
+
 ## Upload WASM hooks
 
 With `wasm-scripting` enabled, the dashboard lists hooks in the active
@@ -757,6 +775,53 @@ The same card has **Allow paired configuration editing**
 (`app-config-edit-enabled`, off by default). When it is on, the paired app
 can read and change the settings declared by this hook (not the global proxy
 configuration and not the pairing key).
+
+### WASM hook runtime options
+
+These advanced options in the **WASM HOOKS** section protect the Android Auto
+connection from slow or failing hooks. They apply after an Android Auto
+reconnect:
+- `wasm_script_quarantine_on_error` (off by default): a hook that traps, does
+  not get its turn within `wasm_script_lock_wait_ms` or exceeds
+  `wasm_script_packet_budget_ms` is skipped until it is reloaded. The other
+  hooks and the normal forwarding continue.
+- `wasm_script_lock_wait_ms` (0 = wait as long as needed, the old behavior)
+  and `wasm_script_packet_budget_ms` (0 = off).
+- `wasm_script_skip_video_packets` (off by default): video data packets are
+  not passed to hooks.
+- `wasm_script_packet_effect_policy`: `legacy` (default, hooks may change,
+  drop and inject packets), `same-size` (only a replacement with the same
+  channel, flags, message id and length) or `observe-only`.
+
+`GET /wasm-hooks-runtime` reports per hook the call count, latency
+percentiles, errors and whether it is quarantined. `GET /wasm-runtime-info`
+reports the WIT version and host features, which the WASM Store uses to check
+the `min_proxy_version`, `required_features` and WIT fields of a catalog
+entry before installing it. `POST /wasm-hooks-upload` uploads a hook in 8 KiB
+base64 chunks with a SHA-256 check, for transports with small frames (VEC).
+
+Besides `host`, hooks can import:
+- `vehicle-data`: the original service discovery response and a JSON
+  snapshot of the sensor and key input data sent by the head unit, before any
+  changes by aa-proxy-rs or other hooks,
+- `ws-events`: subscribe to telemetry topics (`speed`, `location`,
+  `odometer`, `tpms`, `battery`, `vehicle_energy_forecast`, `vehicle.raw`,
+  `vehicle.input`); the events are delivered to `ws-script-handler` once, not
+  once per dashboard client,
+- `app-services`: register a command service for a phone app, see
+  [App pairing for WASM hooks](#app-pairing-for-wasm-hooks).
+
+### Automatic PCM audio source
+
+With `wasm_audio_source_auto` (off by default) aa-proxy-rs can start its own
+PCM stream on the media audio channel of the head unit, which the hooks fill
+with sound (e.g. engine sound generated from the vehicle speed). It plays only
+when the phone media is stopped, the head unit has granted media focus and
+real speed data is fresh; phone media, navigation, calls and other audio stop
+it at once. `wasm_audio_source_request_focus` (off by default) lets it ask the
+head unit for media focus after the phone has released it. It cannot be used
+together with `bt_sco_media_bridge` or `bt_sco_mic_bridge`. The state is shown
+by `GET /audio-source-test`. Changes apply after a reconnect.
 
 ## Battery data from a WebSocket topic
 
