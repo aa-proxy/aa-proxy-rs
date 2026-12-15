@@ -24,6 +24,7 @@ pub fn routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
     router
         .route("/wasm-hooks", get(list))
         .route("/wasm-hooks-runtime", get(runtime_metrics))
+        .route("/wasm-runtime-info", get(runtime_info))
         .route("/wasm-hooks/:name", put(upload).delete(remove))
         .route(
             "/wasm-hooks-upload",
@@ -52,10 +53,10 @@ fn validate_name(name: &str) -> Result<(), ApiError> {
 }
 
 fn validate_magic(header: &[u8]) -> Result<(), ApiError> {
-    if header.len() < 8 || !header.starts_with(b"\0asm") {
+    if header.len() < 8 || !matches!(&header[..8], b"\0asm\x01\0\0\0" | b"\0asm\x0d\0\x01\0") {
         return Err((
             StatusCode::BAD_REQUEST,
-            "The file has no WebAssembly header".into(),
+            "Unsupported WebAssembly core/component header".into(),
         ));
     }
     Ok(())
@@ -139,6 +140,22 @@ struct HookInfo {
     error: Option<String>,
     // Content-addressable identifier for companion store version matching.
     sha256: String,
+}
+
+// Metadata describes the compiled host ABI, not the runtime enable switches.
+async fn runtime_info(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    registry(&state)?;
+    Ok(Json(serde_json::json!({
+        "proxy_version": env!("CARGO_PKG_VERSION"),
+        "wasm_formats": ["component"],
+        "wit_package": "aa:packet",
+        "wit_world": "packet-hook",
+        "wit_api_version": "1.0.0",
+        "wit_sha256": hex::encode(Sha256::digest(include_bytes!("../wit/world.wit"))),
+        "features": ["app-services", "vehicle-data", "ws-events", "automatic-audio-source", "vec-rest-v2", "chunked-wasm-upload", "app-services-rest"]
+    })))
 }
 
 async fn runtime_metrics(
@@ -291,7 +308,7 @@ mod tests {
     fn magic_requires_a_complete_wasm_header() {
         assert!(validate_magic(b"\0asm\x01\0\0\0").is_ok());
         assert!(validate_magic(b"\0asm\x0d\0\x01\0").is_ok());
-        for bytes in [b"".as_slice(), b"\0asm", b"not wasm"] {
+        for bytes in [b"".as_slice(), b"\0asm", b"not wasm", b"\0asm\x02\0\0\0"] {
             assert!(validate_magic(bytes).is_err());
         }
     }

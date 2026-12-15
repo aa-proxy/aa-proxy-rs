@@ -67,7 +67,7 @@
       const installed=hooks.find(h=>h.name===entry.filename);
       const match=installed && typeof installed.sha256==='string' && installed.sha256.toLowerCase()===entry.sha256.toLowerCase();
       const versionStatus=installed?(match?' · Up to date':' · Installed (version unknown or different)'):'';
-      const {card,main,buttons}=moduleCard(entry.name,`${asText(entry.category)||'Other'} · v${entry.version} · ${entry.author||'Unknown author'}${versionStatus}`,asText(entry.description));
+      const {card,main,buttons}=moduleCard(entry.name,`${asText(entry.category)||'Other'} · v${entry.version} · ${entry.author||'Unknown author'}${versionStatus}${entry.wit_api_version?` · WIT ${entry.wit_api_version}`:""}`,asText(entry.description));
       const details=action('Details',()=>detailsFor(entry,card,details),'secondary');
       buttons.append(details);
       if(!match){buttons.append(action(installed?'Replace / update':'Install',()=>installEntry(entry,!!installed),'outline'));}
@@ -120,7 +120,36 @@
   // WASM core modules and WASM components share the four-byte `\0asm` magic.
   // The four bytes after it vary by binary format (for components: 0d 00 01 00).
   // The runtime performs the full validation after upload.
-  function validHeader(bytes){return bytes.length>=8 && [0,97,115,109].every((b,i)=>bytes[i]===b);}
+  function wasmFormat(bytes){
+    if(bytes.length<8||![0,97,115,109].every((b,i)=>bytes[i]===b))return null;
+    const v=Array.from(bytes.slice(4,8)).join(',');
+    return v==='1,0,0,0'?'core':v==='13,0,1,0'?'component':null;
+  }
+  function validHeader(bytes){return wasmFormat(bytes)!==null;}
+  const ABI_FIELDS=['wit_package','wit_world','wit_api_version','wit_sha256'];
+  const VERSION_NUM=/^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$/;
+  function needsCompatibility(e){return ['wasm_format','min_proxy_version','required_features',...ABI_FIELDS].some(k=>e[k]!=null);}
+  function versionAtLeast(actual,min){
+    if(typeof actual!=='string'||typeof min!=='string'||!VERSION_NUM.test(actual)||!VERSION_NUM.test(min))return false;
+    const a=actual.split('.').map(Number),b=min.split('.').map(Number);
+    for(let i=0;i<3;i++){if(a[i]!==b[i])return a[i]>b[i];}return true;
+  }
+  function checkCompatibility(e,r){
+    if(!r||typeof r!=='object')throw new Error('Runtime compatibility information unavailable');
+    if(e.wasm_format!=null&&(!['core','component'].includes(e.wasm_format)||!Array.isArray(r.wasm_formats)||!r.wasm_formats.includes(e.wasm_format)))throw new Error('Unsupported WASM format');
+    if(e.min_proxy_version!=null&&!versionAtLeast(r.proxy_version,e.min_proxy_version))throw new Error(`Requires aa-proxy-rs ${e.min_proxy_version} or newer`);
+    if(ABI_FIELDS.some(k=>e[k]!=null)){
+      for(const k of ABI_FIELDS){
+        if(typeof e[k]!=='string'||!e[k]||typeof r[k]!=='string'||(k==='wit_sha256'?(!/^[0-9a-f]{64}$/i.test(e[k])||e[k].toLowerCase()!==r[k].toLowerCase()):e[k]!==r[k]))throw new Error(`WIT compatibility mismatch: ${k}`);
+      }
+    }
+    if(e.required_features!=null&&(!Array.isArray(e.required_features)||e.required_features.length>32||e.required_features.some(f=>typeof f!=='string'||!Array.isArray(r.features)||!r.features.includes(f))))throw new Error('Required host features unavailable');
+  }
+  async function preflight(entry){
+    if(!needsCompatibility(entry))return;
+    const response=await request('/wasm-runtime-info',{cache:'no-store'});
+    checkCompatibility(entry,await response.json());
+  }
   // Portable SHA-256 for HTTP installations where window.crypto.subtle is unavailable.
   // Input is capped at 16 MiB, so processing on the UI thread is acceptable here.
   function sha256Fallback(bytes){
@@ -167,18 +196,21 @@
     if(installed&&!confirm(`Replace ${entry.filename} with ${entry.name} v${entry.version}?`))return;
     setBusy(true);status(`Downloading ${entry.name} v${entry.version}…`);
     try{
+      await preflight(entry);
       const url=`${CATALOG}modules/${encodeURIComponent(entry.id)}/${encodeURIComponent(entry.id)}-${encodeURIComponent(entry.version)}.wasm`;
       const response=await request(url,{cache:'no-store'});
       const declared=Number(response.headers.get('content-length')||'0');
       if(declared>MAX)throw new Error('Remote WASM too large');
       const bytes=await response.arrayBuffer();
       if(bytes.byteLength!==entry.size_bytes)throw new Error('Size does not match catalog');
-      if(!validHeader(new Uint8Array(bytes.slice(0,8))))throw new Error('Invalid WASM header');
+      const format=wasmFormat(new Uint8Array(bytes.slice(0,8)));
+      if(!format||(entry.wasm_format!=null&&entry.wasm_format!==format))throw new Error('Invalid WASM header or catalog format mismatch');
       status('Verifying SHA-256…');
       const digest=await hash(bytes);
       if(digest!==entry.sha256.toLowerCase())throw new Error('SHA-256 mismatch. Not installing.');
       // If the caller didn't already know it's installed, refresh before PUT to prevent accidental replacement.
       if(!installed){await listHooks(false);if(hooks.some(h=>h.name===entry.filename)&&!confirm(`${entry.filename} is now installed. Replace it?`))return;}
+      await preflight(entry);
       await uploadBytes(entry.filename,bytes);
       renderCatalog();
     }catch(e){status(`Installation failed: ${e.message}`,true);}finally{setBusy(false);}
