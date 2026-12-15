@@ -542,6 +542,10 @@ async fn direct_session(
     }
 }
 
+#[path = "app_services_rest.rs"]
+mod app_services_rest;
+pub(crate) use app_services_rest::rest_frame;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -298,7 +298,12 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/aa-proxy-rs.webp", get(logo_handler));
     #[cfg(feature = "wasm-scripting")]
     let router = wasm_hooks_web::routes(router)
-        .route("/ws/app-services", get(crate::app_services::direct_ws));
+        .route("/ws/app-services", get(crate::app_services::direct_ws))
+        .route(
+            "/app-services/frame",
+            post(crate::app_services::rest_frame)
+                .layer(axum::extract::DefaultBodyLimit::max(36 * 1024)),
+        );
     router.with_state(state)
 }
 
