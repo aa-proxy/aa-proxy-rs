@@ -310,6 +310,8 @@ struct VecRestCall {
     path: String,
     #[serde(default)]
     body: String,
+    #[serde(default)]
+    body_base64: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -424,12 +426,11 @@ pub(crate) async fn handle_vendor_channel_packet(
     let state = ctx.vendor_channel_states.get(&pkt.channel).copied();
 
     debug!(
-        "VEC app packet channel={:#04x} state={:?} flags={:#04x} len={} payload={:02X?}",
+        "VEC app packet channel={:#04x} state={:?} flags={:#04x} len={}",
         pkt.channel,
         state,
         pkt.flags,
-        pkt.payload.len(),
-        pkt.payload
+        pkt.payload.len()
     );
 
     if pkt.payload.len() < 2 {
@@ -659,7 +660,7 @@ pub(crate) async fn handle_vendor_channel_packet(
             let rest_call: VecRestCall = match serde_json::from_str(&body_str) {
                 Ok(v) => v,
                 Err(e) => {
-                    warn!("Invalid VEC REST call JSON: {}; body={}", e, body_str);
+                    warn!("Invalid VEC REST call JSON: {}", e);
                     *pkt = build_error_reply(
                         pkt.channel,
                         format!("Invalid VEC REST call JSON: {}", e),
@@ -680,6 +681,16 @@ pub(crate) async fn handle_vendor_channel_packet(
             };
 
             let channel = pkt.channel;
+            // Do not perform new mutation/transfer operations on the AA packet thread.
+            if rest_call.method == "PUT"
+                || rest_call.method == "DELETE"
+                || rest_call.body_base64.is_some()
+                || rest_call.path.trim().starts_with("/app-services/frame")
+                || rest_call.path.trim().starts_with("/wasm-hooks-upload")
+            {
+                *pkt = build_error_reply(channel, "Use asynchronous REST_CALL for this operation");
+                return Ok(PacketAction::SendBack);
+            }
             let result_call =
                 rest_call_blocking(rest_call.method, rest_call.path, rest_call.body, false);
 
@@ -707,7 +718,7 @@ pub(crate) async fn handle_vendor_channel_packet(
             let rest_call: VecRestCall = match serde_json::from_str(&body_str) {
                 Ok(v) => v,
                 Err(e) => {
-                    warn!("Invalid VEC REST call JSON: {}; body={}", e, body_str);
+                    warn!("Invalid VEC REST call JSON: {}", e);
                     *pkt = build_error_reply(
                         pkt.channel,
                         format!("Invalid VEC REST call JSON: {}", e),
@@ -727,21 +738,24 @@ pub(crate) async fn handle_vendor_channel_packet(
                 }
             };
 
+            static REST_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+            let Ok(permit) = REST_JOBS.try_acquire() else {
+                *pkt = build_error_reply(pkt.channel, "REST bridge busy");
+                return Ok(PacketAction::SendBack);
+            };
             let channel = pkt.channel;
             let request_id = uuid::Uuid::new_v4().to_string();
             let request_id_for_task = request_id.clone();
 
             tokio::spawn(async move {
-                let result_call = match tokio::task::spawn_blocking(move || {
-                    rest_call_blocking(rest_call.method, rest_call.path, rest_call.body, false)
-                })
-                .await
-                {
-                    Ok(result_call) => result_call,
-                    Err(e) => {
-                        format!(r#"{{"ok":false,"error":"rest task failed: {}"}}"#, e)
-                    }
-                };
+                let _permit = permit;
+                let result_call =
+                    match tokio::task::spawn_blocking(move || rest_call_vec(rest_call)).await {
+                        Ok(result_call) => result_call,
+                        Err(e) => {
+                            format!(r#"{{"ok":false,"error":"rest task failed: {}"}}"#, e)
+                        }
+                    };
 
                 let binary_rest_response = result_call.contains("\"body_encoding\":\"base64\"")
                     || result_call.contains("\"body_encoding\": \"base64\"");
@@ -847,8 +861,55 @@ pub(crate) async fn handle_vendor_channel_packet(
     }
 }
 
+// Incoming binary bodies are deliberately small; use the chunked upload endpoint
+// for WASM files instead of relying on inbound AA frame reassembly.
+fn rest_call_vec(call: VecRestCall) -> String {
+    let bytes = match call.body_base64 {
+        Some(encoded) => {
+            if !call.body.is_empty() || encoded.len() > 12 * 1024 {
+                return rest_error(400, "Invalid or oversized binary request");
+            }
+            match BASE64_STANDARD.decode(encoded) {
+                Ok(bytes) if bytes.len() <= 8 * 1024 => Some(bytes),
+                _ => return rest_error(400, "Invalid base64 or binary body exceeds 8 KiB"),
+            }
+        }
+        None => None,
+    };
+    rest_call_impl(call.method, call.path, call.body, false, bytes)
+}
+
+fn rest_error(status: u16, error: &str) -> String {
+    serde_json::json!({"ok":false,"status":status,"error":error}).to_string()
+}
+
 pub fn rest_call_blocking(method: String, path: String, body: String, whitelist: bool) -> String {
+    rest_call_impl(method, path, body, whitelist, None)
+}
+
+fn valid_local_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && path.len() <= 8192
+        && !path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b'\\' || b == b'#' || b == b' ')
+}
+
+fn rest_call_impl(
+    method: String,
+    path: String,
+    body: String,
+    whitelist: bool,
+    binary: Option<Vec<u8>>,
+) -> String {
     let path = path.trim();
+    if !valid_local_path(path) {
+        return rest_error(400, "Invalid local REST path");
+    }
+    if path.split('?').next() == Some("/logs/stream") {
+        return rest_error(400, "Use bounded /logs polling over VEC");
+    }
 
     if whitelist {
         //Whitelist calls
@@ -864,34 +925,46 @@ pub fn rest_call_blocking(method: String, path: String, body: String, whitelist:
             | ("GET", "/tire-pressure-status") => {}
 
             _ => {
-                return format!(
-                    r#"{{"ok":false,"status":403,"error":"route not allowed from script: {} {}"}}"#,
-                    method, path
-                );
+                return rest_error(403, "route not allowed from script");
             }
         }
     }
 
+    if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE") {
+        return rest_error(405, "unsupported method");
+    }
     let url = format!("http://127.0.0.1{}", path);
-
+    // No redirects: the VEC bridge must not follow an external Location.
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+    let request = agent.request(&method, &url);
     let result = match method.as_str() {
-        "GET" => ureq::get(&url).call(),
-
-        "POST" => ureq::post(&url)
-            .set("content-type", "application/json")
-            .send_string(&body),
-
-        _ => {
-            return r#"{"ok":false,"status":405,"error":"unsupported method"}"#.to_string();
-        }
+        // GET/DELETE ignore a text body, as GET did before.
+        "GET" | "DELETE" if binary.is_none() => request.call(),
+        "POST" | "PUT" => match binary {
+            Some(bytes) => request
+                .set("content-type", "application/octet-stream")
+                .send_bytes(&bytes),
+            None => request
+                .set("content-type", "application/json")
+                .send_string(&body),
+        },
+        _ => return rest_error(405, "unsupported method or body"),
     };
 
     match result {
         Ok(response) => {
             let status = response.status();
             let mut bytes = Vec::new();
-
-            if let Err(err) = response.into_reader().read_to_end(&mut bytes) {
+            // Retain support for existing binary downloads, with a finite memory ceiling.
+            const MAX_RESPONSE: u64 = 32 * 1024 * 1024;
+            if let Err(err) = response
+                .into_reader()
+                .take(MAX_RESPONSE + 1)
+                .read_to_end(&mut bytes)
+            {
                 return format!(
                     r#"{{"ok":false,"status":{},"error":{}}}"#,
                     status,
@@ -900,6 +973,9 @@ pub fn rest_call_blocking(method: String, path: String, body: String, whitelist:
                 );
             }
 
+            if bytes.len() as u64 > MAX_RESPONSE {
+                return rest_error(413, "REST response exceeds 32 MiB");
+            }
             match String::from_utf8(bytes) {
                 Ok(text) => {
                     // Keep the old text response shape for normal JSON/config calls.
@@ -933,6 +1009,20 @@ pub fn rest_call_blocking(method: String, path: String, body: String, whitelist:
             }
         }
 
+        Err(ureq::Error::Status(status, response)) => {
+            let mut message = String::new();
+            if response
+                .into_reader()
+                .take(1024)
+                .read_to_string(&mut message)
+                .is_ok()
+                && !message.is_empty()
+            {
+                rest_error(status, &message)
+            } else {
+                rest_error(status, "Local HTTP request rejected")
+            }
+        }
         Err(err) => {
             log::warn!("rest_call failed: {err}");
 
@@ -941,6 +1031,40 @@ pub fn rest_call_blocking(method: String, path: String, body: String, whitelist:
                 serde_json::to_string(&err.to_string())
                     .unwrap_or_else(|_| "\"request failed\"".to_string())
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod rest_v2_tests {
+    use super::*;
+    #[test]
+    fn local_paths_and_script_policy() {
+        assert!(valid_local_path("/logs?after=123&limit=16"));
+        for path in [
+            "//example.org",
+            "http://example.org",
+            "/x#y",
+            "/x y",
+            "/x\ny",
+            "/x\\y",
+        ] {
+            assert!(!valid_local_path(path), "{path:?}");
+        }
+        for (method, path, expected) in [
+            ("PUT", "/wasm-hooks/a.wasm", 403),
+            ("DELETE", "/wasm-hooks/a.wasm", 403),
+            ("POST", "/app-services/frame", 403),
+            ("GET", "/logs/stream", 400),
+        ] {
+            let result: serde_json::Value = serde_json::from_str(&rest_call_blocking(
+                method.into(),
+                path.into(),
+                String::new(),
+                true,
+            ))
+            .unwrap();
+            assert_eq!(result["status"].as_u64(), Some(expected));
         }
     }
 }
