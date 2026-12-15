@@ -782,7 +782,7 @@ impl WasmScriptEngine {
                 values: vec![CustomConfigEntry {
                     name: crate::app_services::PAIRING_FIELD.into(),
                     typ: "string".into(),
-                    description: format!("{} Enter a 64-character hexadecimal key and use the normal configuration Save. Use the same key in the Android controller. Leave blank to keep the existing key; enter revoke to remove it. Use a trusted local admin connection only.",
+                    description: format!("{} Enter a custom pairing key or a 64-character hexadecimal key and use the normal configuration Save. Prefer a randomly generated long key; short passwords can be guessed. Maximum 1024 UTF-8 bytes. Use the same key in the Android controller. Leave blank to keep the existing key; enter revoke to remove it. Use a trusted local admin connection only.",
                         if configured { "Pairing key configured." } else { "Not paired." }),
                     default_value: String::new(),
                     values: None,
@@ -1287,7 +1287,7 @@ impl ScriptRegistry {
             let raw = value
                 .as_str()
                 .context("pairing value must be a string")?
-                .trim();
+                .trim_matches(|c: char| c <= '\u{20}');
             if raw.is_empty() {
                 return Ok(());
             }

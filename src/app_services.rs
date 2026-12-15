@@ -75,6 +75,23 @@ async fn key_for(id: &str) -> Option<Vec<u8>> {
     }
     Some(key)
 }
+// Legacy 64-hex keys remain raw 32-byte keys. Text keys are mapped to
+// 32 bytes identically on the host and controller. This is not a password KDF.
+const MAX_PAIRING_BYTES: usize = 1024;
+fn pairing_secret(value: &str) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        !value.is_empty() && value != "revoke" && value.len() <= MAX_PAIRING_BYTES
+            && !value.chars().any(|c| c.is_control()),
+        "pairing key must be non-empty text (max 1024 UTF-8 bytes, no control characters); revoke is reserved"
+    );
+    if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(hex::decode(value)?);
+    }
+    let mut h = Sha256::new();
+    h.update(b"AAP-APP-1 passphrase\0");
+    h.update(value.as_bytes());
+    Ok(h.finalize().to_vec())
+}
 // The dashboard is a write-only provisioning UI. Keys remain outside the
 // ordinary WASM config store and are never returned via get-config.
 pub(crate) async fn has_pairing_key(id: &str) -> bool {
@@ -88,10 +105,7 @@ pub(crate) async fn update_pairing_key(id: String, value: String) -> anyhow::Res
     }
     anyhow::ensure!(key_path(&id).is_some(), "invalid script identity");
     if value != "revoke" {
-        anyhow::ensure!(
-            value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()),
-            "pairing key must be 64 hexadecimal characters"
-        );
+        pairing_secret(&value)?;
     }
     tokio::task::spawn_blocking(move || {
         write_pairing_key(std::path::Path::new(KEY_DIR), &id, &value)
@@ -125,10 +139,7 @@ fn write_pairing_key(dir: &std::path::Path, id: &str, value: &str) -> anyhow::Re
             Err(e) => return Err(e.into()),
         }
     }
-    anyhow::ensure!(
-        value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()),
-        "pairing key must be 64 hexadecimal characters"
-    );
+    let secret = pairing_secret(value)?;
     let mut builder = DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -160,7 +171,7 @@ fn write_pairing_key(dir: &std::path::Path, id: &str, value: &str) -> anyhow::Re
             options.mode(0o600);
         }
         let mut file = options.open(&temp)?;
-        file.write_all(value.to_ascii_lowercase().as_bytes())?;
+        file.write_all(hex::encode(secret).as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         fs::rename(&temp, &path)?;
@@ -371,7 +382,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aap-pairing-{}", uuid::Uuid::new_v4()));
         let key = "ab".repeat(32);
         assert!(write_pairing_key(&dir, "../unsafe", &key).is_err());
-        assert!(write_pairing_key(&dir, "virtualdrive", "short").is_err());
+        assert!(write_pairing_key(&dir, "virtualdrive", &"x".repeat(1025)).is_err());
+        write_pairing_key(&dir, "virtualdrive", "short").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("virtualdrive.key")).unwrap().trim(), hex::encode(pairing_secret("short").unwrap()));
         write_pairing_key(&dir, "virtualdrive", &key).unwrap();
         let file = dir.join("virtualdrive.key");
         assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), key);
@@ -392,6 +405,14 @@ mod tests {
         assert!(!file.exists());
         write_pairing_key(&dir, "virtualdrive", "revoke").unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn text_key() {
+        assert_eq!(hex::encode(pairing_secret("Motor-Çığ 2026!").unwrap()), "25d33553cf7137073dbba7f674278b21ebc2c600777a2da6441532ed19739cab");
+        assert_eq!(pairing_secret(&"AB".repeat(32)).unwrap(), vec![0xab; 32]);
+        assert!(pairing_secret("revoke").is_err());
+        assert!(pairing_secret("").is_err());
+        assert!(pairing_secret("a\nb").is_err());
     }
     #[test]
     fn auth() {
