@@ -751,6 +751,11 @@ authenticates the messages, it does not encrypt them. For DHU lab setups with
 `aa_server_tcp_addr`, the reverse connection additionally needs
 `app_services_direct_tcp_enabled`, `developer_mode` and `dhu`.
 
+The same card has **Allow paired configuration editing**
+(`app-config-edit-enabled`, off by default). When it is on, the paired app
+can read and change the settings declared by this hook (not the global proxy
+configuration and not the pairing key).
+
 ## Battery data from a WebSocket topic
 
 `battery` is a reserved input topic. Its payload is a JSON string containing

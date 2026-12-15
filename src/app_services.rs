@@ -18,9 +18,14 @@ use tokio_util::sync::CancellationToken;
 
 const KEY_DIR: &str = "/etc/aa-proxy-rs/app-keys";
 pub(crate) const PAIRING_FIELD: &str = "app-pairing-key";
+pub(crate) const CONFIG_EDIT_FIELD: &str = "app-config-edit-enabled";
 pub(crate) fn reserved_config(name: &str) -> bool {
-    name == PAIRING_FIELD
+    name == PAIRING_FIELD || name == CONFIG_EDIT_FIELD
 }
+#[path = "app_config_edit.rs"]
+mod app_config_edit;
+use app_config_edit::ConfigSession;
+const MAX_CONFIG_COMMAND: usize = 8192;
 pub(crate) fn is_pairing_config(full_key: &str) -> bool {
     crate::wasm_config::parse_wasm_config_key(full_key)
         .is_some_and(|(_, name)| name == PAIRING_FIELD)
@@ -267,6 +272,7 @@ async fn connect_once(
         r.port
     );
     let mut seq = 1u64;
+    let mut config_session = ConfigSession::default();
     loop {
         let req = timeout(Duration::from_secs(15), line(&mut s)).await??;
         let fields: Vec<&str> = req.split(' ').collect();
@@ -274,7 +280,7 @@ async fn connect_once(
             fields.len() == 4
                 && fields[0] == "REQ"
                 && fields[1].parse::<u64>().ok() == Some(seq)
-                && fields[2].len() <= MAX_COMMAND * 2,
+                && fields[2].len() <= MAX_CONFIG_COMMAND * 2,
             "invalid request"
         );
         let body = format!("REQ {} {}", fields[1], fields[2]);
@@ -294,10 +300,14 @@ async fn connect_once(
         );
         // Route only to the declaring script, not the global WS broadcast.
         // Deliberately discard packet effects from this command transport.
-        anyhow::ensure!(command.len() <= MAX_COMMAND, "invalid command length");
-        let reply = match engine.ws_script_handler(r.topic.clone(), command).await {
-            Ok((reply, _)) if !reply.is_empty() && reply.len() <= MAX_REPLY => reply,
-            _ => "{\"error\":\"app command failed\"}".into(),
+        let reply = if command.starts_with("@cfg/") {
+            config_session.handle(engine, &command).await
+        } else {
+            anyhow::ensure!(command.len() <= MAX_COMMAND, "invalid command length");
+            match engine.ws_script_handler(r.topic.clone(), command).await {
+                Ok((reply, _)) if !reply.is_empty() && reply.len() <= MAX_REPLY => reply,
+                _ => "{\"error\":\"app command failed\"}".into(),
+            }
         };
         let body = format!("RES {seq} {}", hex::encode(reply));
         write(
@@ -474,6 +484,7 @@ async fn direct_session(
     );
     direct_write(s, format!("READY {}", mac(&key, &format!("ready {ctx}")))).await?;
     let mut seq = 1u64;
+    let mut config_session = ConfigSession::default();
     loop {
         let req = direct_read(s, 15).await?;
         let fields: Vec<&str> = req.split(' ').collect();
@@ -481,7 +492,7 @@ async fn direct_session(
             fields.len() == 4
                 && fields[0] == "REQ"
                 && fields[1].parse::<u64>().ok() == Some(seq)
-                && fields[2].len() <= MAX_COMMAND * 2,
+                && fields[2].len() <= MAX_CONFIG_COMMAND * 2,
             "invalid request"
         );
         let body = format!("REQ {} {}", fields[1], fields[2]);
@@ -510,13 +521,17 @@ async fn direct_session(
                 && !engine.runtime_quarantined(),
             "service unavailable"
         );
-        anyhow::ensure!(command.len() <= MAX_COMMAND, "invalid command length");
-        let reply = match engine
-            .ws_script_handler(registration.topic.clone(), command)
-            .await
-        {
-            Ok((reply, _)) if !reply.is_empty() && reply.len() <= MAX_REPLY => reply,
-            _ => "{\"error\":\"app command failed\"}".into(),
+        let reply = if command.starts_with("@cfg/") {
+            config_session.handle(&engine, &command).await
+        } else {
+            anyhow::ensure!(command.len() <= MAX_COMMAND, "invalid command length");
+            match engine
+                .ws_script_handler(registration.topic.clone(), command)
+                .await
+            {
+                Ok((reply, _)) if !reply.is_empty() && reply.len() <= MAX_REPLY => reply,
+                _ => "{\"error\":\"app command failed\"}".into(),
+            }
         };
         let body = format!("RES {seq} {}", hex::encode(reply));
         direct_write(s, format!("{body} {}", mac(&key, &format!("{ctx} {body}")))).await?;
