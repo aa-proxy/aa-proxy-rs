@@ -5,7 +5,7 @@ use crate::web::AppState;
 use axum::body::Body;
 use axum::extract::{Path, RawBody, State};
 use axum::http::StatusCode;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use hyper::body::HttpBody;
 use serde::Serialize;
@@ -25,6 +25,10 @@ pub fn routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/wasm-hooks", get(list))
         .route("/wasm-hooks-runtime", get(runtime_metrics))
         .route("/wasm-hooks/:name", put(upload).delete(remove))
+        .route(
+            "/wasm-hooks-upload",
+            post(chunk_upload::handle).layer(axum::extract::DefaultBodyLimit::max(14 * 1024)),
+        )
 }
 
 fn validate_name(name: &str) -> Result<(), ApiError> {
@@ -209,6 +213,9 @@ async fn remove(
     fs::remove_file(path).await.map_err(io_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[path = "wasm_chunk_upload.rs"]
+mod chunk_upload;
 
 #[cfg(test)]
 mod tests {
