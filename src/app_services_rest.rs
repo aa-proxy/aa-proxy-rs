@@ -140,6 +140,7 @@ async fn process(
             && key_for(engine.script_id()).await.as_deref() == Some(s.key.as_slice()),
         "pairing changed"
     );
+    let mut close = false;
     let response = if !s.authenticated {
         anyhow::ensure!(
             same(
@@ -165,7 +166,10 @@ async fn process(
         );
         let command = String::from_utf8(hex::decode(fields[2])?)?;
         anyhow::ensure!(!command.is_empty(), "empty command");
-        let reply = if command.starts_with("@cfg/") {
+        let reply = if command == "@ui/close" {
+            close = true;
+            "{\"ok\":true}".to_owned()
+        } else if command.starts_with("@cfg/") {
             s.config.handle(&engine, &command).await
         } else {
             anyhow::ensure!(command.len() <= MAX_COMMAND, "invalid command length");
@@ -186,7 +190,9 @@ async fn process(
         format!("{body} {}", mac(&s.key, &format!("{} {body}", s.context)))
     };
     s.expires = Instant::now() + IDLE;
-    sessions.insert(id.clone(), s);
+    if !close {
+        sessions.insert(id.clone(), s);
+    }
     Ok(FrameReply {
         session: id,
         frame: response,
