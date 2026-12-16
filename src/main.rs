@@ -1,3 +1,4 @@
+use aa_proxy_rs::battery_runtime::BatteryRuntime;
 use aa_proxy_rs::bluetooth;
 use aa_proxy_rs::bt_sco::{self, BtScoOptions};
 use aa_proxy_rs::bt_sco_echo::BtScoEchoSettings;
@@ -743,6 +744,7 @@ async fn tokio_main(
     sensor_channel: Arc<Mutex<Option<u8>>>,
     input_channel: Arc<Mutex<Option<u8>>>,
     last_battery_data: Arc<RwLock<Option<BatteryData>>>,
+    battery_runtime: BatteryRuntime,
     last_odometer_data: Arc<RwLock<Option<OdometerData>>>,
     last_speed: Arc<RwLock<Option<i32>>>,
     last_service_discovery_response: SharedServiceDiscoveryResponse,
@@ -772,6 +774,7 @@ async fn tokio_main(
         sensor_channel,
         input_channel,
         last_battery_data,
+        battery_runtime,
         last_odometer_data,
         last_speed,
         last_service_discovery_response,
@@ -1707,6 +1710,8 @@ fn main() -> Result<()> {
     let profile_connected = Arc::new(AtomicBool::new(false));
     let last_battery_data = Arc::new(RwLock::new(None));
     let last_battery_data_cloned = last_battery_data.clone();
+    let battery_runtime = BatteryRuntime::default();
+    let battery_runtime_cloned = battery_runtime.clone();
     let last_odometer_data = Arc::new(RwLock::new(None));
     let last_speed: Arc<RwLock<Option<i32>>> = Arc::new(RwLock::new(None));
     let last_speed_cloned = last_speed.clone();
@@ -1753,6 +1758,7 @@ fn main() -> Result<()> {
             tx.clone(),
             sensor_channel.clone(),
             last_battery_data.clone(),
+            battery_runtime.clone(),
         );
     }
 
@@ -1828,6 +1834,7 @@ fn main() -> Result<()> {
             sensor_channel_cloned,
             input_channel_cloned,
             last_battery_data_cloned,
+            battery_runtime_cloned,
             last_odometer_data,
             last_speed_cloned,
             last_service_discovery_response_cloned,
@@ -1865,6 +1872,7 @@ fn main() -> Result<()> {
                 sensor_channel,
                 input_channel,
                 last_battery_data,
+                battery_runtime,
                 last_speed,
                 last_service_discovery_response,
                 media_tap_endpoints,

@@ -1,3 +1,4 @@
+use crate::battery_runtime::BatteryRuntime;
 use crate::bluetooth::{load_known_devices, KNOWN_DEVICES_FILE};
 use crate::bt_helper;
 #[cfg(feature = "wasm-scripting")]
@@ -12,9 +13,9 @@ use crate::config::SharedConfigJson;
 use crate::config::BASE_CONFIG_DIR;
 use crate::crash;
 use crate::device_info;
-use crate::ev::receive_battery_data;
 use crate::ev::BatteryData;
 use crate::ev::EV_MODEL_FILE;
+use crate::ev::{receive_battery_request, BatteryRequest};
 use crate::inject_displays;
 use crate::map_album_art::{
     global_album_art_store, replacement_png_for_config, status_for_config, validate_png,
@@ -47,7 +48,7 @@ use axum::{
     body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, RawBody, State,
+        Query, RawBody, RawQuery, State,
     },
     http::{header, HeaderMap, Response, StatusCode},
     response::{Html, IntoResponse},
@@ -165,6 +166,7 @@ pub struct AppState {
     pub sensor_channel: Arc<Mutex<Option<u8>>>,
     pub input_channel: Arc<Mutex<Option<u8>>>,
     pub last_battery_data: Arc<RwLock<Option<BatteryData>>>,
+    pub battery_runtime: BatteryRuntime,
     pub last_odometer_data: Arc<RwLock<Option<OdometerData>>>,
     pub last_speed: Arc<RwLock<Option<i32>>>,
     pub last_service_discovery_response: SharedServiceDiscoveryResponse,
@@ -711,10 +713,11 @@ async fn map_album_art_delete_handler() -> impl IntoResponse {
 
 pub async fn battery_handler(
     State(state): State<Arc<AppState>>,
-    Json(data): Json<BatteryData>,
+    Json(data): Json<BatteryRequest>,
 ) -> impl IntoResponse {
-    match receive_battery_data(
+    match receive_battery_request(
         data,
+        &state.battery_runtime,
         &state.tx,
         &state.sensor_channel,
         state.last_battery_data.clone(),
@@ -726,7 +729,17 @@ pub async fn battery_handler(
     }
 }
 
-async fn battery_status_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn battery_status_handler(
+    State(state): State<Arc<AppState>>,
+    RawQuery(query): RawQuery,
+) -> impl IntoResponse {
+    if query.as_deref().is_some_and(|query| {
+        query
+            .split('&')
+            .any(|part| matches!(part, "includeRuntime=1" | "includeRuntime=true"))
+    }) {
+        return Json(state.battery_runtime.snapshot()).into_response();
+    }
     let data = state.last_battery_data.read().await;
     match &*data {
         Some(d) => Json(serde_json::to_value(d).unwrap()).into_response(),
@@ -3062,6 +3075,7 @@ mod tests {
             sensor_channel: Arc::new(Mutex::new(None)),
             input_channel: Arc::new(Mutex::new(None)),
             last_battery_data: Arc::new(RwLock::new(None)),
+            battery_runtime: BatteryRuntime::default(),
             last_odometer_data: Arc::new(RwLock::new(None)),
             last_speed: Arc::new(RwLock::new(None)),
             last_service_discovery_response: Arc::new(RwLock::new(None)),
@@ -3072,6 +3086,67 @@ mod tests {
             ws_event_tx,
             script_registry: None,
         })
+    }
+
+    #[tokio::test]
+    async fn battery_runtime_http_legacy_contract() {
+        let state = test_state().await;
+        let response = battery_status_handler(State(state.clone()), RawQuery(None))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        state.battery_runtime.start_session();
+        let old = r#"{"battery_level_percentage":75,"battery_capacity_wh":50000,"reference_air_density":1.2,"external_temp_celsius":8.0}"#;
+        let legacy: BatteryData = serde_json::from_str(old).unwrap();
+        let request: BatteryRequest = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            serde_json::to_value(&request.data).unwrap(),
+            serde_json::to_value(&legacy).unwrap()
+        );
+        assert!(request.runtime.is_none());
+        let response = battery_handler(State(state.clone()), Json(request))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(&to_bytes(response.into_body()).await.unwrap()[..], b"OK");
+        let invalid =
+            serde_json::from_str::<BatteryRequest>(r#"{"runtime":{"hvacOn":true}}"#).unwrap();
+        let response = battery_handler(State(state.clone()), Json(invalid))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.battery_runtime.snapshot()["runtime"], json!({}));
+        let request = serde_json::from_str::<BatteryRequest>(r#"{"battery_level_wh":10000,"runtime":{"hvacOn":false,"batteryTempC":24.5,"batterySohPercent":101}}"#).unwrap();
+        let response = battery_handler(State(state.clone()), Json(request))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = battery_status_handler(
+            State(state.clone()),
+            RawQuery(Some("includeRuntime=1".into())),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let snapshot: Value =
+            serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
+        assert_eq!(
+            snapshot["runtime"],
+            json!({"hvacOn":false,"batteryTempC":24.5})
+        );
+        *state.last_battery_data.write().await = Some(legacy);
+        let response = battery_status_handler(State(state.clone()), RawQuery(None))
+            .await
+            .into_response();
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::to_value(&*state.last_battery_data.read().await).unwrap()
+        );
+        assert!(value.get("runtime").is_none());
+        state.battery_runtime.end_session();
+        assert_eq!(state.battery_runtime.snapshot()["runtime"], json!({}));
     }
 
     fn sample_sdr_with_main_display() -> ServiceDiscoveryResponse {

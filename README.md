@@ -857,3 +857,15 @@ the loaded hooks. A connected
 Android Auto sensor channel is required to send the EV packet. In web-only
 mode, the log confirms receipt and reports that no sensor channel exists;
 this does not prove delivery to a phone.
+
+## Optional battery runtime telemetry
+
+`POST /battery` and the reserved `battery` topic accept an optional `runtime`
+object (see [contract](docs/BATTERY_RUNTIME.md)). The original five battery
+fields, mandatory level, packet generation and default `/battery-status`
+response are unchanged. `GET /battery-status?includeRuntime=1` returns fresh
+runtime-only readings and their receipt ages. This is available to REST, VEC
+and WASM callers; it does not modify the VEM or protobuf. Values are in-memory,
+expire by field and are cleared when the MITM session ends or starts. No
+configuration change or additional reconnect is needed after installing the
+new binary; a connected MITM session is required to retain the extension.
