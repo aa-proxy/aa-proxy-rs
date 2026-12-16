@@ -924,6 +924,8 @@ fn rest_call_impl(
             | ("POST", "/inject_rotary")
             | ("GET", "/speed")
             | ("GET", "/battery-status")
+            | ("GET", "/battery-status?includeRuntime=1")
+            | ("GET", "/battery-status?includeRuntime=true")
             | ("GET", "/odometer-status")
             | ("GET", "/tire-pressure-status") => {}
 

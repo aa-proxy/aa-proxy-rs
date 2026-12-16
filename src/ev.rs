@@ -1,3 +1,4 @@
+use crate::battery_runtime::BatteryRuntime;
 use crate::web::ServerEvent;
 use nix::sys::signal::{kill as nix_kill, Signal};
 use nix::unistd::Pid;
@@ -40,6 +41,15 @@ pub struct BatteryData {
     pub external_temp_celsius: Option<f32>,
 }
 
+/// Additive REST/topic envelope. BatteryData itself remains the legacy packet/status type.
+#[derive(Debug, Deserialize)]
+pub struct BatteryRequest {
+    #[serde(flatten)]
+    pub data: BatteryData,
+    #[serde(default)]
+    pub runtime: Option<serde_json::Value>,
+}
+
 #[derive(Debug)]
 pub enum EvTaskCommand {
     Start(String), // command line: executable path plus arguments as one string
@@ -68,12 +78,12 @@ fn validate_battery_data(data: &BatteryData) -> std::result::Result<(), String> 
     Ok(())
 }
 
-fn battery_from_topic(event: &ServerEvent) -> std::result::Result<Option<BatteryData>, String> {
+fn battery_from_topic(event: &ServerEvent) -> std::result::Result<Option<BatteryRequest>, String> {
     if event.topic != "battery" {
         return Ok(None);
     }
-    let data: BatteryData = serde_json::from_str(&event.payload).map_err(|e| e.to_string())?;
-    validate_battery_data(&data)?;
+    let data: BatteryRequest = serde_json::from_str(&event.payload).map_err(|e| e.to_string())?;
+    validate_battery_data(&data.data)?;
     Ok(Some(data))
 }
 
@@ -99,20 +109,38 @@ pub async fn receive_battery_data(
     Ok(())
 }
 
+/// Both REST and the reserved topic go through the same extension ingestion.
+pub async fn receive_battery_request(
+    request: BatteryRequest,
+    runtime: &BatteryRuntime,
+    tx: &SharedPacketSender,
+    sensor_channel: &SharedSensorChannel,
+    last_battery_data: Arc<RwLock<Option<BatteryData>>>,
+) -> std::result::Result<(), String> {
+    validate_battery_data(&request.data)?;
+    let rejected = runtime.merge(request.runtime.as_ref());
+    if rejected != 0 {
+        warn!("{} ignored {} invalid or out-of-order battery runtime entries", NAME, rejected);
+    }
+    receive_battery_data(request.data, tx, sensor_channel, last_battery_data).await
+}
+
 /// Subscribe before hooks start so on-create events are also received.
 pub fn spawn_battery_topic_collector(
     mut events: broadcast::Receiver<ServerEvent>,
     tx: SharedPacketSender,
     sensor_channel: SharedSensorChannel,
     last_battery_data: Arc<RwLock<Option<BatteryData>>>,
+    runtime: BatteryRuntime,
 ) {
     tokio::spawn(async move {
         loop {
             match events.recv().await {
                 Ok(event) => match battery_from_topic(&event) {
                     Ok(Some(data)) => {
-                        if let Err(e) = receive_battery_data(
+                        if let Err(e) = receive_battery_request(
                             data,
+                            &runtime,
                             &tx,
                             &sensor_channel,
                             last_battery_data.clone(),
@@ -322,7 +350,7 @@ mod battery_topic_tests {
         let data = battery_from_topic(&event("battery", r#"{"battery_level_percentage":75}"#))
             .unwrap()
             .unwrap();
-        assert_eq!(data.battery_level_percentage, Some(75.0));
+        assert_eq!(data.data.battery_level_percentage, Some(75.0));
         assert!(
             battery_from_topic(&event("battery", r#"{"battery_level_wh":12000}"#))
                 .unwrap()
@@ -351,21 +379,43 @@ mod battery_topic_tests {
         assert!(validate_battery_data(&data).is_err());
     }
 
+    #[test]
+    fn battery_runtime_preserves_legacy_validation() {
+        for payload in [
+            r#"{"battery_level_percentage":0}"#,
+            r#"{"battery_level_wh":0,"runtime":null}"#,
+            r#"{"battery_level_percentage":75,"runtime":{"batteryVoltageV":400}}"#,
+            r#"{"battery_level_percentage":75,"runtime":"ignored"}"#,
+        ] {
+            assert!(battery_from_topic(&event("battery", payload)).unwrap().is_some());
+        }
+        for payload in [
+            r#"{"runtime":{"batteryVoltageV":400}}"#,
+            r#"{"battery_level_percentage":101,"battery_level_wh":1,"runtime":{}}"#,
+            r#"{"battery_level_percentage":"75","runtime":{}}"#,
+        ] {
+            assert!(battery_from_topic(&event("battery", payload)).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn topic_reaches_the_real_ev_model_sender_once() {
         let (events, rx) = broadcast::channel(16);
         let (packets, mut packet_rx) = mpsc::channel(16);
         let last = Arc::new(RwLock::new(None));
+        let runtime = BatteryRuntime::default();
+        runtime.start_session();
         spawn_battery_topic_collector(
             rx,
             Arc::new(Mutex::new(Some(packets))),
             Arc::new(Mutex::new(Some(7))),
             last.clone(),
+            runtime.clone(),
         );
         events
             .send(event(
                 "battery",
-                r#"{"battery_level_percentage":75,"battery_capacity_wh":50000}"#,
+                r#"{"battery_level_percentage":75,"battery_capacity_wh":50000,"runtime":{"batteryTempC":24.5}}"#,
             ))
             .unwrap();
         let packet = timeout(Duration::from_secs(2), packet_rx.recv())
@@ -393,6 +443,12 @@ mod battery_topic_tests {
             last.read().await.as_ref().unwrap().battery_level_percentage,
             Some(75.0)
         );
+        assert_eq!(runtime.snapshot()["runtime"]["batteryTempC"], 24.5);
+        assert!(packet_rx.try_recv().is_err());
+        events.send(event("battery", r#"{"battery_level_percentage":75,"battery_capacity_wh":50000}"#)).unwrap();
+        let legacy_packet = timeout(Duration::from_secs(2), packet_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(legacy_packet.payload, packet.payload);
+        assert_eq!(runtime.snapshot()["runtime"]["batteryTempC"], 24.5);
         assert!(packet_rx.try_recv().is_err());
     }
 }

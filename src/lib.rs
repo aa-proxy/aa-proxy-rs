@@ -2,6 +2,7 @@ pub mod album_art_inject;
 pub mod aoa;
 #[cfg(feature = "wasm-scripting")]
 mod app_services;
+pub mod battery_runtime;
 pub mod bluetooth;
 pub mod bt_helper;
 pub mod bt_real_hu_passthrough;

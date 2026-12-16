@@ -63,6 +63,7 @@ use crate::config::{Action, SharedConfig};
 use crate::config::{TCP_DHU_PORT, TCP_SERVER_PORT};
 use crate::ev::spawn_ev_client_task;
 use crate::ev::BatteryData;
+use crate::battery_runtime::BatteryRuntime;
 use crate::ev::EvTaskCommand;
 use crate::mitm::endpoint_reader;
 use crate::mitm::proxy;
@@ -657,6 +658,7 @@ pub async fn io_loop(
     sensor_channel: Arc<Mutex<Option<u8>>>,
     input_channel: Arc<Mutex<Option<u8>>>,
     last_battery: Arc<RwLock<Option<BatteryData>>>,
+    battery_runtime: BatteryRuntime,
     last_speed: Arc<RwLock<Option<i32>>>,
     last_service_discovery_response: SharedServiceDiscoveryResponse,
     media_tap_endpoints: SharedMediaTapEndpoints,
@@ -1109,6 +1111,7 @@ pub async fn io_loop(
         if config.mitm {
             let mut tx_lock = tx.lock().await;
             *tx_lock = Some(tx_hu.clone());
+            battery_runtime.start_session();
         }
 
         // dedicated reading threads:
@@ -1201,6 +1204,7 @@ pub async fn io_loop(
             }
         }
 
+        battery_runtime.end_session();
         #[cfg(feature = "wasm-scripting")]
         app_cancel.cancel();
         // Cancel all tcp_bridge tasks spawned for this session before cleanup
