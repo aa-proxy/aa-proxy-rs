@@ -62,6 +62,39 @@ fn connect_attempt_timeout(limit_secs: u64) -> Duration {
     }
 }
 
+/// Whether the peer already closed or reset a freshly accepted socket, checked without blocking
+/// and without consuming data (`recv` with `MSG_PEEK | MSG_DONTWAIT`).
+///
+/// An RFCOMM connect request waits in bluer's profile channel until we take it. When the phone
+/// opens AA RFCOMM while we are busy elsewhere (e.g. paging another known device for 10-20 s), it
+/// gives up after a few seconds and closes the link, and the request we take later carries a dead
+/// socket: the first write then fails with "Connection reset by peer".
+///
+/// Returns the reason when the socket is dead, `None` when it is alive (no data yet, or data
+/// waiting to be read).
+fn accepted_socket_dead(fd: &impl std::os::fd::AsRawFd) -> Option<String> {
+    let mut byte = 0u8;
+    let ret = unsafe {
+        libc::recv(
+            fd.as_raw_fd(),
+            &mut byte as *mut u8 as *mut libc::c_void,
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    match ret {
+        0 => Some("closed by peer".to_string()),
+        n if n > 0 => None,
+        _ => {
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => None,
+                _ => Some(err.to_string()),
+            }
+        }
+    }
+}
+
 // module name for logging engine
 const NAME: &str = "<i><bright-black> bluetooth: </>";
 
@@ -6018,6 +6051,13 @@ impl Bluetooth {
             }
 
             let stream = req.accept()?;
+            if let Some(why) = accepted_socket_dead(&stream) {
+                warn!(
+                    "{} 📱 AA Wireless Profile: RFCOMM from <b>{}</> is stale ({}), ignoring it and waiting for the next one",
+                    NAME, addr, why
+                );
+                continue;
+            }
             info!(
                 "{} 🧪 bt-wireless-proxy: accepted PHONE AA Wireless RFCOMM from {} ({})",
                 NAME, addr, reason
@@ -6195,6 +6235,13 @@ impl Bluetooth {
                     }
 
                     let stream = req.accept()?;
+                    if let Some(why) = accepted_socket_dead(&stream) {
+                        warn!(
+                            "{} 🧪 bt-wireless-proxy rendezvous: phone AA RFCOMM from {} is stale ({}), ignoring it and waiting for the next one",
+                            NAME, addr, why
+                        );
+                        continue;
+                    }
                     info!(
                         "{} 🧪 bt-wireless-proxy rendezvous: accepted PHONE AA RFCOMM from {}; buffered {} HU frame(s) will be replayed",
                         NAME,
@@ -8237,5 +8284,26 @@ mod tests {
             connect_attempt_timeout(u16::MAX as u64),
             Duration::from_secs(20)
         );
+    }
+
+    #[test]
+    fn accepted_socket_dead_detects_closed_peer() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        // alive, nothing to read yet
+        let (ours, peer) = UnixStream::pair().unwrap();
+        assert_eq!(accepted_socket_dead(&ours), None);
+
+        // alive with data waiting: the data must stay unread
+        let mut peer = peer;
+        peer.write_all(b"x").unwrap();
+        assert_eq!(accepted_socket_dead(&ours), None);
+        assert_eq!(accepted_socket_dead(&ours), None);
+
+        // closed by the peer
+        let (ours, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        assert!(accepted_socket_dead(&ours).is_some());
     }
 }
