@@ -95,6 +95,24 @@ fn accepted_socket_dead(fd: &impl std::os::fd::AsRawFd) -> Option<String> {
     }
 }
 
+/// A registered HSP HS profile.
+///
+/// bluer unregisters a profile when its `ProfileHandle` is dropped, not when the `Session` is.
+/// The handle lives in the task that accepts the HSP connections and that task only ends when
+/// the handle does, so dropping the session alone left the profile registered for good (and
+/// every later registration failed with "UUID already registered"). Dropping this aborts the
+/// task, which drops the handle and lets bluer unregister the profile.
+struct HspRegistration {
+    task: JoinHandle<()>,
+    _session: bluer::Session,
+}
+
+impl Drop for HspRegistration {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 // module name for logging engine
 const NAME: &str = "<i><bright-black> bluetooth: </>";
 
@@ -6480,7 +6498,7 @@ impl Bluetooth {
         Ok(())
     }
 
-    async fn register_hsp_trigger_profile(&self, bt_sco: bool) -> Option<bluer::Session> {
+    async fn register_hsp_trigger_profile(&self, bt_sco: bool) -> Option<HspRegistration> {
         if self.dongle_mode {
             return None;
         }
@@ -6506,7 +6524,7 @@ impl Bluetooth {
         match session.register_profile(profile).await {
             Ok(handle) => {
                 info!("{} 🎧 Headset Profile (HSP): registered", NAME);
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
                     let mut h = handle;
                     loop {
                         let req = match h.next().await {
@@ -6560,7 +6578,10 @@ impl Bluetooth {
                         }
                     }
                 });
-                Some(session)
+                Some(HspRegistration {
+                    task,
+                    _session: session,
+                })
             }
             Err(e) => {
                 warn!(
@@ -6574,7 +6595,7 @@ impl Bluetooth {
 
     /// Drop HSP session here - this unregisters the profile from BlueZ.
     /// We do it explicitly with a small delay to give BlueZ time to clean up.
-    async fn unregister_hsp(hsp_session: Option<bluer::Session>) {
+    async fn unregister_hsp(hsp_session: Option<HspRegistration>) {
         if let Some(sess) = hsp_session {
             info!("{} 🎧 Headset Profile (HSP): unregistering ...", NAME);
             drop(sess);
@@ -7955,7 +7976,7 @@ impl Bluetooth {
                     // accept and immediately drop the HSP control stream so Android Auto
                     // Bluetooth handshakes are not affected. The SCO/eSCO audio socket is
                     // handled separately by the bt_sco listener.
-                    tokio::spawn(async move {
+                    let task = tokio::spawn(async move {
                         let mut h = handle;
                         loop {
                             let req = match h.next().await {
@@ -8010,8 +8031,11 @@ impl Bluetooth {
                         }
                     });
 
-                    // Keep handle for unregister
-                    hsp_handle = Some(session);
+                    // Keep the registration for unregister (see HspRegistration)
+                    hsp_handle = Some(HspRegistration {
+                        task,
+                        _session: session,
+                    });
                 }
                 Err(e) => {
                     warn!(
