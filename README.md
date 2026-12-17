@@ -407,73 +407,18 @@ You can easily download the log file via the [embedded web interface](#embedded-
 The log archive also contains `aa-proxy-console.txt`, the recent lines kept in
 RAM, see [Console logs](#console-logs).
 
-### Head units that ask the driver first (e.g. Ford SYNC 3)
-Some head units, like the Ford SYNC 3, show a prompt such as "Enable Android Auto?" when the USB
-device is connected and start Android Auto only after the driver answers it. With the default settings
-aa-proxy-rs gives up waiting after a few seconds, while the prompt is still on the screen, and the
-connection never comes up. The log then shows the `MTP stage failed` / `did not enable the accessory
-gadget` warnings, and the `🔌 car AOA string` lines show what the car sent so far.
+### Settings for specific head units
+Some head units need a few options changed. The
+[Head unit notes](https://aa-proxy.github.io/docs/head-units) in the documentation describe them,
+with the log messages to look for and the values that worked, e.g. for:
+- head units that ask the driver first, like the Ford SYNC 3 (longer USB waits),
+- incoming calls on the Ford SYNC 3 where the caller hears nothing (`bt_hfp_guard`),
+- Android Automotive cars like Volvo, which do not start Android Auto by themselves, and the Honda
+  CR-V 2019 (presenting the phone's USB identity with the `usb_gadget_*` options),
+- older head units that need `tls_backend = "openssl"` in MITM mode.
 
-For such a head unit, enable `legacy` mode and raise the USB waits (in `config.toml` or in the web
-interface, advanced options):
-```toml
-legacy = true
-usb_gadget_accessory_start_wait_secs = 90  # time to answer the prompt (default 6)
-usb_gadget_enable_wait_secs = 30           # default 5
-```
-Only use longer waits when your head unit needs them: they also make aa-proxy-rs wait that long before
-it retries when something goes wrong on the USB side.
-
-`usb_gadget_write_transfer_bytes` (default `0` = one 512-byte USB packet per transfer) can be set to e.g.
-`16384` to send the video to the head unit in larger USB transfers, which needs fewer transfers and less
-CPU. Not every USB device controller handles that well, so test it on your board, and go back to `0` if
-the connection becomes unstable.
-
-### Incoming calls: the caller hears nothing (e.g. Ford SYNC 3)
-Some head units lose the microphone on incoming calls when the phone plays its ringtone over the car
-("in-band ringing"): you can answer and hear the caller, but the caller hears nothing, while outgoing
-calls work. This is seen on Ford SYNC 3 set to its own ringtone. The car's "Use Phone Ringtone" setting
-avoids it but is reset at every drive, and recent Android versions no longer have the developer option
-that turned in-band ringing off.
-
-Android turns in-band ringing off while more than one hands-free device is connected. With
-```toml
-bt_hfp_guard = true
-```
-aa-proxy-rs stays connected to the phone during the Android Auto session as a second, silent
-hands-free device. It tells the phone (Android 14+) that it must never take calls, never be the active
-device and never get in-band ringing, so calls stay on the car and the phone stops ringing in-band.
-The log shows `connected as a silent second hands-free unit` when it works; a phone that refuses this
-(older Android) is left alone. The phone lists aa-proxy-rs as a connected device during the session.
-It is not used together with `bt_sco` (which routes the calls through aa-proxy-rs) or `bt_poweroff`.
-
-### Android Auto doesn't start by itself (Android Automotive head units, e.g. Volvo)
-Head units based on Android Automotive (cars with "Google built-in", e.g. Volvo, Polestar) remember the
-"start Android Auto" choice per USB device, identified by its serial number, vendor id and product id.
-They start Android Auto by itself for your phone on a cable, but not for aa-proxy-rs, which presents
-its own identity: the car shows its home screen until you tap the Android Auto icon, and the log shows
-`MTP stage failed` / `did not enable the accessory gadget` until then.
-
-aa-proxy-rs can present your phone's USB identity instead (in `config.toml` or in the web interface,
-advanced options):
-```toml
-legacy = true
-usb_gadget_serial = "<your phone's USB serial>"
-usb_gadget_manufacturer = "Google"
-usb_gadget_product = "<your phone's model, as it reports it on USB>"
-usb_gadget_mtp_vendor_id = "18d1"   # legacy mode only
-usb_gadget_mtp_product_id = "4ee7"  # legacy mode only
-```
-Take the values from your phone connected to a computer the same way as to the car (e.g. with or
-without USB debugging): `adb devices` shows the serial, `lsusb -v` the ids (`idVendor`, `idProduct`)
-and the strings (`iManufacturer`, `iProduct`, `iSerial`). The ids above are a Pixel with USB debugging
-on; without it, a Pixel uses `4ee1`.
-
-Empty options keep the default identity (`aa-proxy`, the board's serial, `18d1:4ee1`). The vendor and
-product id only change the MTP stage of `legacy` mode; the accessory stage always uses the standard
-Android Auto ids. The options apply after a restart of aa-proxy-rs. Reported to work on a 2024 Volvo
-S60 with a Pixel; which of the values the car really needs is not known yet, the serial number is the
-most likely one.
+The USB gadget options, including `usb_gadget_write_transfer_bytes` for larger USB transfers, are
+described in the [configuration options](https://aa-proxy.github.io/docs/config-options#usb-gadget-options).
 
 ## Connecting to Desktop Head Unit (DHU)
 
