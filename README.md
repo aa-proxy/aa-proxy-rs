@@ -398,6 +398,22 @@ The script can be configured in `config.toml` and is executed with the arguments
 
 Thanks to the power of open source, even older EVs can now enjoy modern features and a much better navigation experience!
 
+## Day/night map theme (experimental)
+
+Android Auto switches the map between the light and the dark theme from the head unit's night mode
+sensor, which many cars without automatic headlights don't have: the map then stays light. With
+`night_mode`, aa-proxy-rs provides that sensor itself (MITM mode only):
+
+```toml
+night_mode = "auto"                 # off (default) | auto | day | night
+night_mode_location = "52.23,21.01" # latitude,longitude for "auto"; empty: the head unit's GPS
+```
+
+`auto` makes the map dark between sunset and sunrise, computed from `night_mode_location` (or the
+position the head unit reports, if it has GPS) and the current time, so the device needs the right
+time. `day` and `night` force one theme. If the head unit has its own night mode sensor, these
+settings override it. Changes apply after an Android Auto reconnect.
+
 ## Troubleshooting
 Sometimes deleting the system Bluetooth cache at /var/lib/bluetooth and restarting bluetoothd fixes persistent issues with device connectivity.
 Consider also using "Forget" of bluetooth device in the Android phone.
