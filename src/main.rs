@@ -1760,6 +1760,7 @@ fn main() -> Result<()> {
             last_battery_data.clone(),
             battery_runtime.clone(),
         );
+        aa_proxy_rs::night_mode::spawn_injector(config.clone(), tx.clone(), sensor_channel.clone());
     }
 
     // heartbeat updated by scheduler_probe[0], watched by a plain OS thread

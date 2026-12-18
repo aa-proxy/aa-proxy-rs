@@ -73,7 +73,7 @@ use protobuf::{Enum, EnumOrUnknown, Message};
 use protos::ControlMessageType::{self, *};
 
 use crate::config::{
-    Action::Stop, AppConfig, BtScoMediaBridgeAudioType, SharedConfig, VideoInMotionLevel,
+    Action::Stop, AppConfig, BtScoMediaBridgeAudioType, NightMode, SharedConfig, VideoInMotionLevel,
 };
 use crate::config_types::HexdumpLevel;
 use crate::ev::EvTaskCommand;
@@ -2431,6 +2431,32 @@ pub async fn pkt_modify_hook(
             match protos::SensorMessageId::from_i32(message_id).unwrap_or(SENSOR_MESSAGE_ERROR) {
                 SENSOR_MESSAGE_REQUEST => {
                     if let Ok(mut msg) = SensorRequest::parse_from_bytes(data) {
+                        if msg.type_() == SensorType::SENSOR_NIGHT_MODE
+                            && cfg.night_mode != NightMode::Off
+                        {
+                            // We provide this sensor (see night_mode.rs): answer the phone
+                            // ourselves, the head unit may not have it at all.
+                            info!(
+                                "{} night_mode: AA requested SENSOR_NIGHT_MODE, answering it ourselves (mode: {})",
+                                get_name(proxy_type),
+                                cfg.night_mode
+                            );
+                            let mut response = SensorResponse::new();
+                            response.set_status(MessageStatus::STATUS_SUCCESS);
+
+                            let mut payload: Vec<u8> = response.write_to_bytes()?;
+                            payload.insert(0, ((SENSOR_MESSAGE_RESPONSE as u16) >> 8) as u8);
+                            payload.insert(1, ((SENSOR_MESSAGE_RESPONSE as u16) & 0xff) as u8);
+
+                            *pkt = Packet {
+                                channel: ch,
+                                flags: ENCRYPTED | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
+                                final_length: None,
+                                payload,
+                            };
+                            crate::night_mode::sensor_requested();
+                            return Ok(PacketAction::SendBack);
+                        }
                         if msg.type_() == SensorType::SENSOR_VEHICLE_ENERGY_MODEL_DATA {
                             let has_sensor_fuel = ctx
                                 .sensors
@@ -2606,6 +2632,33 @@ pub async fn pkt_modify_hook(
                             pkt.payload = msg.write_to_bytes()?;
                             pkt.payload.insert(0, (message_id >> 8) as u8);
                             pkt.payload.insert(1, (message_id & 0xff) as u8);
+                        }
+
+                        if cfg.night_mode != NightMode::Off {
+                            // the head unit's position for night_mode = "auto"
+                            if proxy_type == ProxyType::HeadUnit && flow == PacketFlow::FromEndpoint
+                            {
+                                if let Some(loc) = msg.location_data.first() {
+                                    crate::night_mode::update_hu_location(
+                                        loc.latitude_e7(),
+                                        loc.longitude_e7(),
+                                    );
+                                }
+                            }
+                            // night mode values from the head unit itself: use ours instead
+                            if !msg.night_mode_data.is_empty() {
+                                if let Some(is_night) = crate::night_mode::current_is_night(
+                                    cfg.night_mode,
+                                    &cfg.night_mode_location,
+                                ) {
+                                    for nm in msg.night_mode_data.iter_mut() {
+                                        nm.set_night_mode(is_night);
+                                    }
+                                    pkt.payload = msg.write_to_bytes()?;
+                                    pkt.payload.insert(0, (message_id >> 8) as u8);
+                                    pkt.payload.insert(1, (message_id & 0xff) as u8);
+                                }
+                            }
                         }
 
                         if cfg.collect_speed {
@@ -3509,7 +3562,9 @@ pub async fn pkt_modify_hook(
                 || cfg.collect_speed
                 || cfg.collect_location
                 || cfg.tire_pressure
+                || cfg.night_mode != NightMode::Off
             {
+                crate::night_mode::session_started();
                 if let Some(svc) = msg
                     .services
                     .iter()
@@ -3761,6 +3816,38 @@ pub async fn pkt_modify_hook(
                     ctx.ev_tx
                         .send(EvTaskCommand::Start(path.to_string()))
                         .await?;
+                }
+            }
+
+            // Night mode sensor (night_mode.rs), for head units without a light sensor
+            if cfg.night_mode != NightMode::Off {
+                if let Some(svc) = msg
+                    .services
+                    .iter_mut()
+                    .find(|svc| !svc.sensor_source_service.sensors.is_empty())
+                {
+                    let sensors = &mut svc.sensor_source_service.as_mut().unwrap().sensors;
+                    if sensors
+                        .iter()
+                        .any(|s| s.sensor_type() == SensorType::SENSOR_NIGHT_MODE)
+                    {
+                        info!(
+                            "{} <yellow>{:?}</>: the head unit has a NIGHT_MODE sensor, night_mode = {} overrides it",
+                            get_name(proxy_type),
+                            control.unwrap(),
+                            cfg.night_mode
+                        );
+                    } else {
+                        info!(
+                            "{} <yellow>{:?}</>: adding <b><green>NIGHT_MODE</> sensor (night_mode = {})...",
+                            get_name(proxy_type),
+                            control.unwrap(),
+                            cfg.night_mode
+                        );
+                        let mut sensor = Sensor::new();
+                        sensor.set_sensor_type(SensorType::SENSOR_NIGHT_MODE);
+                        sensors.push(sensor);
+                    }
                 }
             }
 

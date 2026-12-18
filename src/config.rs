@@ -248,6 +248,32 @@ impl Display for VideoInMotionLevel {
     }
 }
 
+/// Day/night map theme sent to the phone (SENSOR_NIGHT_MODE), see `night_mode.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NightMode {
+    /// Leave it to the head unit (current behavior).
+    #[default]
+    Off,
+    /// Night between sunset and sunrise, from `night_mode_location` or the head unit's GPS.
+    Auto,
+    /// Always day.
+    Day,
+    /// Always night.
+    Night,
+}
+
+impl Display for NightMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Day => "day",
+            Self::Night => "night",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OverlayHwAccel {
@@ -744,6 +770,12 @@ pub struct AppConfig {
     /// Level of video-in-motion spoofing applied when `video_in_motion` is enabled.
     /// `low` only forces gear to PARK; `full` (default) spoofs all motion-related sensors.
     pub level_video_in_motion: VideoInMotionLevel,
+    /// Day/night map theme: `off` (default, the head unit decides), `auto` (sunset/sunrise),
+    /// `day` or `night`.
+    pub night_mode: NightMode,
+    /// Position for `night_mode = "auto"` as "latitude,longitude" in degrees. Empty: the head
+    /// unit's GPS position.
+    pub night_mode_location: String,
     pub disable_media_sink: bool,
     pub disable_tts_sink: bool,
     pub developer_mode: bool,
@@ -1267,6 +1299,8 @@ impl Default for AppConfig {
             remove_tap_restriction: false,
             video_in_motion: false,
             level_video_in_motion: VideoInMotionLevel::Full,
+            night_mode: NightMode::Off,
+            night_mode_location: String::new(),
             disable_media_sink: false,
             disable_tts_sink: false,
             developer_mode: false,
@@ -1697,6 +1731,8 @@ impl AppConfig {
         doc["remove_tap_restriction"] = value(self.remove_tap_restriction);
         doc["video_in_motion"] = value(self.video_in_motion);
         doc["level_video_in_motion"] = value(self.level_video_in_motion.to_string());
+        doc["night_mode"] = value(self.night_mode.to_string());
+        doc["night_mode_location"] = value(self.night_mode_location.clone());
         doc["disable_media_sink"] = value(self.disable_media_sink);
         doc["disable_tts_sink"] = value(self.disable_tts_sink);
         doc["developer_mode"] = value(self.developer_mode);

@@ -496,6 +496,15 @@
               "values": ["low", "full"],
               "requires": "video_in_motion"
             },
+            "night_mode": {
+              "typ": "select",
+              "description": "Day/night map theme for head units without a light sensor (e.g. no automatic headlights). `off` (default): the head unit decides. `auto`: dark between sunset and sunrise, from `night_mode_location` or the head unit's GPS. `day` / `night`: always light / dark. Applies after a reconnect.",
+              "values": ["off", "auto", "day", "night"]
+            },
+            "night_mode_location": {
+              "typ": "string",
+              "description": "Position for `night_mode = auto` as `latitude,longitude` in degrees (e.g. `52.23,21.01`). Empty: the head unit's GPS position, if it has one."
+            },
             "remove_tap_restriction": {
               "typ": "boolean",
               "description": "Remove tap restrictions. Affects the situation where tapping too frequently while driving triggers a temporary lockout warning. May not work, depending on phone and Android version."
