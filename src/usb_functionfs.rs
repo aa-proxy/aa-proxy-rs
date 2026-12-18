@@ -481,6 +481,12 @@ impl FfsGadget {
                     "{} 🔌 USB Manager: no ACCESSORY_START seen in MTP stage after retries",
                     NAME
                 );
+                // The fallback below has not been seen to help such a car; the fix so far was
+                // always a setting: the phone's USB identity or longer USB waits.
+                warn!(
+                    "{} 🔌 USB Manager: the head unit may check the USB identity or need longer USB waits, see https://aa-proxy.github.io/docs/head-units",
+                    NAME
+                );
                 if require_accessory_start {
                     return None;
                 }
