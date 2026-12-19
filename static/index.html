@@ -2212,7 +2212,12 @@
           });
           if (!res.ok) {
             const t = await res.text();
-            showSnackbar("Save failed: " + t, "error");
+            let msg = t;
+            try {
+              const j = JSON.parse(t);
+              if (j && typeof j.message === "string") msg = j.message;
+            } catch (_) {}
+            showSnackbar("Save failed: " + msg, "error");
             return;
           }
           // Pairing is write-only. Clear successfully submitted keys, without

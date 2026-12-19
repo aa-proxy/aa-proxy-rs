@@ -1,6 +1,7 @@
 use crate::battery_runtime::BatteryRuntime;
 use crate::bluetooth::{load_known_devices, KNOWN_DEVICES_FILE};
 use crate::bt_helper;
+use crate::config::validate_wpa_passphrase;
 #[cfg(feature = "wasm-scripting")]
 use crate::config::wasm_script_limits_config_section;
 use crate::config::Action;
@@ -2606,6 +2607,24 @@ async fn update_config_entry(
             .into_response();
     }
 
+    if entry.key == "wpa_passphrase" {
+        let checked = match &entry.value {
+            serde_json::Value::String(s) => validate_wpa_passphrase(s),
+            _ => Err("Wi-Fi password must be a string".to_string()),
+        };
+        if let Err(message) = checked {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "status": "error",
+                    "key": entry.key,
+                    "message": message
+                })),
+            )
+                .into_response();
+        }
+    }
+
     // Convert serde_json::Value to toml_edit value
     let toml_val = match &entry.value {
         serde_json::Value::Bool(b) => value(*b),
@@ -2761,6 +2780,18 @@ async fn set_config(
                 .into_response();
         }
     };
+
+    if let Err(message) = validate_wpa_passphrase(&new_cfg.wpa_passphrase) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "error",
+                "key": "wpa_passphrase",
+                "message": message
+            })),
+        )
+            .into_response();
+    }
 
     {
         crash::set_crash_handler_enabled(

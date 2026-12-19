@@ -1520,6 +1520,25 @@ pub fn wasm_script_limits_config_section() -> ConfigValues {
     }
 }
 
+/// Checks a Wi-Fi password the same way hostapd does for `wpa_passphrase`:
+/// 8 to 63 printable ASCII characters. hostapd refuses to start with any
+/// other value, which leaves the device without Wi-Fi.
+pub fn validate_wpa_passphrase(passphrase: &str) -> Result<(), String> {
+    if !passphrase.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(
+            "Wi-Fi password may contain only printable ASCII characters (no accents, emoji or tabs)"
+                .to_string(),
+        );
+    }
+    let len = passphrase.len();
+    if !(8..=63).contains(&len) {
+        return Err(format!(
+            "Wi-Fi password must be 8 to 63 characters long (it has {len})"
+        ));
+    }
+    Ok(())
+}
+
 impl AppConfig {
     const CONFIG_JSON: &str = include_str!("../static/config.json");
 
@@ -1862,5 +1881,25 @@ impl AppConfig {
     pub fn load_config_json() -> Result<ConfigJson, Box<dyn std::error::Error>> {
         let parsed: ConfigJson = serde_json::from_str(Self::CONFIG_JSON)?;
         Ok(parsed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wpa_passphrase_validation() {
+        assert!(validate_wpa_passphrase(IDENTITY_NAME).is_ok());
+        assert!(validate_wpa_passphrase("Abc12345").is_ok());
+        assert!(validate_wpa_passphrase("with space #\"'\\ ;=").is_ok());
+        assert!(validate_wpa_passphrase(&"x".repeat(63)).is_ok());
+
+        assert!(validate_wpa_passphrase("").is_err());
+        assert!(validate_wpa_passphrase("Abc1234").is_err());
+        assert!(validate_wpa_passphrase(&"x".repeat(64)).is_err());
+        assert!(validate_wpa_passphrase("zażółć gęślą").is_err());
+        assert!(validate_wpa_passphrase("tab\tinside").is_err());
+        assert!(validate_wpa_passphrase("new\nline1").is_err());
     }
 }

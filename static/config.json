@@ -9,7 +9,7 @@
         },
         "wpa_passphrase": {
           "typ": "string",
-          "description": "Wi-Fi password used as the WPA pre-shared key (WPA-PSK)"
+          "description": "Wi-Fi password used as the WPA pre-shared key (WPA-PSK). 8 to 63 printable ASCII characters (letters, digits, spaces and symbols; no accents or emoji)."
         },
         "country_code": {
           "typ": "string",
