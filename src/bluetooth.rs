@@ -2379,6 +2379,43 @@ fn wpa_quote(value: &str) -> String {
     format!("\"{}\"", escaped)
 }
 
+/// wpa_supplicant fields whose values are secrets and must not be logged.
+const WPA_SECRET_FIELDS: &[&str] = &["psk", "password", "wep_key0", "sae_password"];
+
+fn is_wpa_secret_field(field: &str) -> bool {
+    WPA_SECRET_FIELDS
+        .iter()
+        .any(|f| field.eq_ignore_ascii_case(f))
+}
+
+/// `wpa_cli` arguments as they may be logged: the value after a secret field
+/// name (e.g. `set_network 0 psk "..."`) is replaced.
+fn wpa_args_for_log(args: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut hide_next = false;
+    for arg in args {
+        if hide_next {
+            out.push("<not logged>".to_string());
+            hide_next = false;
+        } else {
+            out.push(arg.to_string());
+            hide_next = is_wpa_secret_field(arg);
+        }
+    }
+    out
+}
+
+/// A wpa_supplicant control command as it may be logged, see `wpa_args_for_log()`.
+fn wpa_cmd_for_log(cmd: &str) -> String {
+    let args: Vec<&str> = cmd.splitn(4, ' ').collect();
+    // SET_NETWORK <id> <field> <value>: the value may contain spaces.
+    if args.len() == 4 && is_wpa_secret_field(args[2]) {
+        format!("{} {} {} <not logged>", args[0], args[1], args[2])
+    } else {
+        cmd.to_string()
+    }
+}
+
 async fn wpa_cli_output(iface: &str, args: &[&str]) -> Result<String> {
     let output = timeout(
         Duration::from_secs(5),
@@ -2396,7 +2433,10 @@ async fn wpa_cli_output(iface: &str, args: &[&str]) -> Result<String> {
     } else {
         Err(format!(
             "wpa_cli {:?} failed status={} stdout={} stderr={}",
-            args, output.status, stdout, stderr
+            wpa_args_for_log(args),
+            output.status,
+            stdout,
+            stderr
         )
         .into())
     }
@@ -2468,10 +2508,10 @@ async fn run_wpa_cli_wifi_join(
 fn wpactrl_cmd(client: &mut wpactrl::Client, cmd: &str) -> Result<String> {
     let response = client
         .request(cmd)
-        .map_err(|e| format!("wpactrl command {:?} failed: {}", cmd, e))?;
+        .map_err(|e| format!("wpactrl command {:?} failed: {}", wpa_cmd_for_log(cmd), e))?;
     let trimmed = response.trim();
     if trimmed.eq_ignore_ascii_case("FAIL") {
-        Err(format!("wpactrl command {:?} returned FAIL", cmd).into())
+        Err(format!("wpactrl command {:?} returned FAIL", wpa_cmd_for_log(cmd)).into())
     } else {
         Ok(response)
     }
@@ -8292,6 +8332,27 @@ impl Bluetooth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wpa_secrets_are_not_logged() {
+        assert_eq!(
+            wpa_args_for_log(&["set_network", "0", "psk", "\"car secret\""]),
+            vec!["set_network", "0", "psk", "<not logged>"]
+        );
+        assert_eq!(
+            wpa_args_for_log(&["set_network", "0", "ssid", "\"car\""]),
+            vec!["set_network", "0", "ssid", "\"car\""]
+        );
+        assert_eq!(
+            wpa_cmd_for_log("SET_NETWORK 3 psk \"car secret 1\""),
+            "SET_NETWORK 3 psk <not logged>"
+        );
+        assert_eq!(
+            wpa_cmd_for_log("SET_NETWORK 3 ssid \"car\""),
+            "SET_NETWORK 3 ssid \"car\""
+        );
+        assert_eq!(wpa_cmd_for_log("PING"), "PING");
+    }
 
     #[test]
     fn connect_attempt_timeout_defaults_to_connect_profile_timeout() {
