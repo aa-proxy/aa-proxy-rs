@@ -6478,8 +6478,10 @@ impl Bluetooth {
 
         let mut info = WifiInfoResponse::new();
         info!(
-            "{} 🛜 Sending Host SSID and Password: {}, {}",
-            NAME, wifi_config.ssid, wifi_config.wpa_key
+            "{} 🛜 Sending Host SSID and Password: {}, <{} characters, not logged>",
+            NAME,
+            wifi_config.ssid,
+            wifi_config.wpa_key.chars().count()
         );
         info.set_ssid(wifi_config.ssid);
         info.set_key(wifi_config.wpa_key);
