@@ -577,6 +577,24 @@ mod runtime_metric_tests {
 /// so writing a cache file never triggers the hooks watcher.
 const WASM_CACHE_DIR: &str = "/data/aa-proxy-rs/wasm-cache";
 
+/// Length of the key part in a cache file name (`<stem>-<key>.cwasm`).
+const WASM_CACHE_KEY_LEN: usize = 16;
+
+/// True if `name` is a compiled cache file of the hook `stem` and of no other
+/// hook: `obd-<key>.cwasm` belongs to `obd`, `obd-extra-<key>.cwasm` doesn't.
+fn is_wasm_cache_file_of(name: &str, stem: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(stem)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    let Some(key) = rest.strip_suffix(".cwasm") else {
+        return false;
+    };
+    key.len() == WASM_CACHE_KEY_LEN && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Compiling a component with Cranelift takes several seconds on a single-core
 /// board at every start. Keep the compiled artifact, keyed by the wasm bytes and
 /// the engine's compatibility hash, and load that instead when it matches.
@@ -606,7 +624,7 @@ fn load_component_cached(engine: &Engine, path: &Path) -> Result<Component> {
         })
         .collect();
     let cache_dir = Path::new(WASM_CACHE_DIR);
-    let cache_file = cache_dir.join(format!("{}-{}.cwasm", stem, &key[..16]));
+    let cache_file = cache_dir.join(format!("{}-{}.cwasm", stem, &key[..WASM_CACHE_KEY_LEN]));
 
     if cache_file.is_file() {
         // SAFETY: the file was written by this binary's own serialize() below and
@@ -640,10 +658,9 @@ fn load_component_cached(engine: &Engine, path: &Path) -> Result<Component> {
             let write = || -> std::io::Result<()> {
                 fs::create_dir_all(cache_dir)?;
                 // Drop older caches of the same hook so /data doesn't fill up.
-                let prefix = format!("{}-", stem);
                 for entry in fs::read_dir(cache_dir)?.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    if name.starts_with(&prefix) && name.ends_with(".cwasm") {
+                    if is_wasm_cache_file_of(&name, &stem) {
                         let _ = fs::remove_file(entry.path());
                     }
                 }
@@ -664,6 +681,30 @@ fn load_component_cached(engine: &Engine, path: &Path) -> Result<Component> {
     }
 
     Ok(component)
+}
+
+#[cfg(test)]
+mod wasm_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_file_belongs_only_to_its_hook() {
+        let key = "0123456789abcdef";
+        assert!(is_wasm_cache_file_of(&format!("obd-{key}.cwasm"), "obd"));
+        assert!(is_wasm_cache_file_of(
+            &format!("obd-extra-{key}.cwasm"),
+            "obd-extra"
+        ));
+
+        assert!(!is_wasm_cache_file_of(
+            &format!("obd-extra-{key}.cwasm"),
+            "obd"
+        ));
+        assert!(!is_wasm_cache_file_of(&format!("obdx-{key}.cwasm"), "obd"));
+        assert!(!is_wasm_cache_file_of("obd-0123.cwasm", "obd"));
+        assert!(!is_wasm_cache_file_of("obd-0123456789abcdeg.cwasm", "obd"));
+        assert!(!is_wasm_cache_file_of(&format!("obd-{key}.wasm"), "obd"));
+    }
 }
 
 pub struct WasmScriptEngine {
