@@ -610,19 +610,7 @@ fn load_component_cached(engine: &Engine, path: &Path) -> Result<Component> {
     digest.update(compat.finish().to_le_bytes());
     let key = hex::encode(digest.finalize());
 
-    let stem: String = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "hook".to_string())
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let stem = script_id_from_path(path);
     let cache_dir = Path::new(WASM_CACHE_DIR);
     let cache_file = cache_dir.join(format!("{}-{}.cwasm", stem, &key[..WASM_CACHE_KEY_LEN]));
 
