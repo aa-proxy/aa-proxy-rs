@@ -37,7 +37,14 @@ const NAME: &str = "<i><bright-black> mtp: </>";
 // Only what's needed to look like a plausible Android/MTP device long
 // enough for a head unit to move on to probing for AOA support; nothing
 // here claims any real media capability, matching the POC exactly.
-pub const SUPPORTED_OPERATION_CODES: &[MtpOperation] = &[GetDeviceInfo, OpenSession, CloseSession];
+pub const SUPPORTED_OPERATION_CODES: &[MtpOperation] = &[
+    GetDeviceInfo,
+    OpenSession,
+    CloseSession,
+    GetStorageIds,
+    GetNumObjects,
+    GetObjectHandles,
+];
 pub const SUPPORTED_EVENT_CODES: &[MtpEvent] = &[];
 pub const PLAYBACK_FORMATS: &[MtpFormat] = &[];
 pub const CAPTURE_FORMATS: &[MtpFormat] = &[];
@@ -116,12 +123,23 @@ impl MtpServer {
 
             let response = match request.code {
                 GetDeviceInfo => self.do_get_device_info(&mut data),
-                OpenSession | GetNumObjects | GetStorageIds | GetStorageInfo | GetObjectHandles
-                | ResetDevice | CloseSession => MtpResponse::Ok,
+                // These two have a data phase: an MTP host (e.g. VW MIB3) waits for it and
+                // only times out after ~90 s if the response comes alone, which delays the
+                // AOA switch. Answer like a locked Android phone: no storages, no objects.
+                GetStorageIds | GetObjectHandles => {
+                    data.put_empty_array();
+                    MtpResponse::Ok
+                }
+                OpenSession | GetNumObjects | GetStorageInfo | ResetDevice | CloseSession => {
+                    MtpResponse::Ok
+                }
                 _ => MtpResponse::OperationNotSupported,
             };
 
             let mut response = MtpResponsePacket::new(response, request.transaction_id);
+            if request.code == GetNumObjects {
+                response.add_parameter(0)?;
+            }
             if data.has_data() {
                 data.write(&mut writer).await?;
             }
