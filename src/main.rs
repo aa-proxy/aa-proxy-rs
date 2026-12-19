@@ -6,7 +6,9 @@ use aa_proxy_rs::button::button_handler;
 use aa_proxy_rs::config::SharedConfig;
 use aa_proxy_rs::config::SharedConfigJson;
 use aa_proxy_rs::config::WifiConfig;
-use aa_proxy_rs::config::{Action, AppConfig, TCP_SERVER_PORT};
+use aa_proxy_rs::config::{
+    validate_wpa_passphrase, Action, AppConfig, IDENTITY_NAME, TCP_SERVER_PORT,
+};
 use aa_proxy_rs::crash;
 use aa_proxy_rs::device_info;
 use aa_proxy_rs::ev::{spawn_battery_topic_collector, BatteryData};
@@ -490,7 +492,7 @@ fn init_wifi_config(cfg: &AppConfig) -> Result<WifiConfig> {
         port: TCP_SERVER_PORT,
         ssid: cfg.ssid.clone(),
         bssid,
-        wpa_key: cfg.wpa_passphrase.clone(),
+        wpa_key: cfg.effective_wpa_passphrase().to_string(),
     })
 }
 
@@ -1230,7 +1232,7 @@ async fn tokio_main(
                                     ap_iface: cfg.bt_wireless_proxy_car_wifi_ap_iface.clone(),
                                     phone_wifi_mode: cfg.bt_wireless_proxy_phone_wifi_mode.clone(),
                                     phone_ap_ssid: cfg.ssid.clone(),
-                                    phone_ap_key: cfg.wpa_passphrase.clone(),
+                                    phone_ap_key: cfg.effective_wpa_passphrase().to_string(),
                                     phone_ap_ip: format!("{}.1", cfg.wlan_subnet),
                                     phone_ap_channel: cfg.channel,
                                     rewrite_ip: cfg.bt_wireless_proxy_rewrite_ip.clone(),
@@ -1460,7 +1462,19 @@ fn render_template(template: &str, vars: &[(&str, &str)]) -> String {
     output
 }
 
+/// Logs an error when `wpa_passphrase` is not usable by hostapd, so it is
+/// visible why the default password is used instead.
+fn check_wpa_passphrase(config: &AppConfig) {
+    if let Err(e) = validate_wpa_passphrase(&config.wpa_passphrase) {
+        error!(
+            "{} 🔑 invalid wpa_passphrase in config: {}; using the default Wi-Fi password <b>\"{}\"</> instead",
+            NAME, e, IDENTITY_NAME
+        );
+    }
+}
+
 fn generate_hostapd_conf(config: AppConfig) -> std::io::Result<()> {
+    check_wpa_passphrase(&config);
     info!(
         "{} 🗃️ Generating config from input template: <bold><green>{}</>",
         NAME, HOSTAPD_CONF_IN
@@ -1487,7 +1501,7 @@ fn generate_hostapd_conf(config: AppConfig) -> std::io::Result<()> {
             ("COUNTRY_CODE", &config.country_code),
             ("CHANNEL", &config.channel.to_string()),
             ("SSID", &config.ssid),
-            ("WPA_PASSPHRASE", &config.wpa_passphrase),
+            ("WPA_PASSPHRASE", config.effective_wpa_passphrase()),
         ],
     );
 
@@ -1569,6 +1583,8 @@ fn main() -> Result<()> {
         generate_hostapd_conf(config).expect("error generating config from template");
         return Ok(());
     }
+
+    check_wpa_passphrase(&config);
 
     // show SBC model
     let mut led_support = false;

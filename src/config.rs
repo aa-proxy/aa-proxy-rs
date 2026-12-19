@@ -1542,6 +1542,17 @@ pub fn validate_wpa_passphrase(passphrase: &str) -> Result<(), String> {
 impl AppConfig {
     const CONFIG_JSON: &str = include_str!("../static/config.json");
 
+    /// The Wi-Fi password actually used for the access point and sent to the
+    /// phone. An invalid `wpa_passphrase` (e.g. edited by hand in config.toml)
+    /// would keep hostapd from starting, so the default password is used
+    /// instead to keep the device reachable.
+    pub fn effective_wpa_passphrase(&self) -> &str {
+        match validate_wpa_passphrase(&self.wpa_passphrase) {
+            Ok(()) => &self.wpa_passphrase,
+            Err(_) => IDENTITY_NAME,
+        }
+    }
+
     pub fn load(config_file: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
         use ::config::File;
         let config_builder = ::config::Config::builder()
@@ -1901,5 +1912,14 @@ mod tests {
         assert!(validate_wpa_passphrase("zażółć gęślą").is_err());
         assert!(validate_wpa_passphrase("tab\tinside").is_err());
         assert!(validate_wpa_passphrase("new\nline1").is_err());
+    }
+
+    #[test]
+    fn effective_wpa_passphrase_falls_back_to_default() {
+        let mut cfg = AppConfig::default();
+        cfg.wpa_passphrase = "MyLongPassword".to_string();
+        assert_eq!(cfg.effective_wpa_passphrase(), "MyLongPassword");
+        cfg.wpa_passphrase = "short".to_string();
+        assert_eq!(cfg.effective_wpa_passphrase(), IDENTITY_NAME);
     }
 }

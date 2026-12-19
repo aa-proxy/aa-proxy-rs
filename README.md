@@ -125,6 +125,10 @@ From the next time onward, the system should automatically connect to your phone
 > Password: `password`  
 >
 > See below for instructions on how to connect to the device's Wi-Fi network.
+>
+> The Wi-Fi password (`wpa_passphrase`) must be 8 to 63 printable ASCII characters. The web interface
+> refuses other values. If `config.toml` is edited by hand and contains an invalid password, the
+> default password `aa-proxy` is used instead (with an error in the log), so the device stays reachable.
 
 ## Status LED
 If the board has a status LED, aa-proxy-rs uses it to show the connection status.
