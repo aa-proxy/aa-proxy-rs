@@ -1520,6 +1520,24 @@ pub fn wasm_script_limits_config_section() -> ConfigValues {
     }
 }
 
+/// True for config keys whose values must not be written to the log
+/// (passwords, tokens). Matched by name, so new keys like that are covered too.
+pub fn is_secret_config_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["password", "passphrase", "token", "secret", "psk"]
+        .iter()
+        .any(|word| key.contains(word))
+}
+
+/// Value of a config entry as it may be logged: secrets are replaced.
+pub fn loggable_config_value(key: &str, value: &impl std::fmt::Display) -> String {
+    if is_secret_config_key(key) {
+        "<not logged>".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
 /// Checks a Wi-Fi password the same way hostapd does for `wpa_passphrase`:
 /// 8 to 63 printable ASCII characters. hostapd refuses to start with any
 /// other value, which leaves the device without Wi-Fi.
@@ -1912,6 +1930,19 @@ mod tests {
         assert!(validate_wpa_passphrase("zażółć gęślą").is_err());
         assert!(validate_wpa_passphrase("tab\tinside").is_err());
         assert!(validate_wpa_passphrase("new\nline1").is_err());
+    }
+
+    #[test]
+    fn secret_config_values_are_not_logged() {
+        assert!(is_secret_config_key("wpa_passphrase"));
+        assert!(is_secret_config_key("companion_bt_auth_token"));
+        assert!(is_secret_config_key("wasm.foo.api_password"));
+        assert!(!is_secret_config_key("ssid"));
+        assert_eq!(
+            loggable_config_value("wpa_passphrase", &"MySecret1"),
+            "<not logged>"
+        );
+        assert_eq!(loggable_config_value("ssid", &"aa-proxy"), "aa-proxy");
     }
 
     #[test]

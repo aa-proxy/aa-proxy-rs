@@ -1,6 +1,7 @@
 use crate::battery_runtime::BatteryRuntime;
 use crate::bluetooth::{load_known_devices, KNOWN_DEVICES_FILE};
 use crate::bt_helper;
+use crate::config::loggable_config_value;
 use crate::config::validate_wpa_passphrase;
 #[cfg(feature = "wasm-scripting")]
 use crate::config::wasm_script_limits_config_section;
@@ -2561,7 +2562,9 @@ async fn update_config_entry(
                 } else {
                     info!(
                         "{} WASM config entry updated: {} = {}",
-                        NAME, entry.key, entry.value
+                        NAME,
+                        entry.key,
+                        loggable_config_value(&entry.key, &entry.value)
                     );
                 }
                 (
@@ -2682,7 +2685,9 @@ async fn update_config_entry(
             *cfg = new_cfg;
             info!(
                 "{} Config entry updated: {} = {}",
-                NAME, entry.key, entry.value
+                NAME,
+                entry.key,
+                loggable_config_value(&entry.key, &entry.value)
             );
             (
                 StatusCode::OK,
@@ -2744,7 +2749,12 @@ async fn apply_wasm_config_values_from_root(
         if crate::app_services::is_pairing_config(&key) {
             info!("{} WASM pairing updated: {}", NAME, key);
         } else {
-            info!("{} WASM config entry updated: {} = {}", NAME, key, value);
+            info!(
+                "{} WASM config entry updated: {} = {}",
+                NAME,
+                key,
+                loggable_config_value(&key, &value)
+            );
         }
     }
 
