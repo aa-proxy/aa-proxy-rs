@@ -573,6 +573,99 @@ mod runtime_metric_tests {
     }
 }
 
+/// Where compiled hook components are kept between boots. Outside the hooks dir,
+/// so writing a cache file never triggers the hooks watcher.
+const WASM_CACHE_DIR: &str = "/data/aa-proxy-rs/wasm-cache";
+
+/// Compiling a component with Cranelift takes several seconds on a single-core
+/// board at every start. Keep the compiled artifact, keyed by the wasm bytes and
+/// the engine's compatibility hash, and load that instead when it matches.
+fn load_component_cached(engine: &Engine, path: &Path) -> Result<Component> {
+    use sha2::{Digest, Sha256};
+    use std::hash::{Hash, Hasher};
+
+    let bytes = fs::read(path)?;
+    let mut compat = std::collections::hash_map::DefaultHasher::new();
+    engine.precompile_compatibility_hash().hash(&mut compat);
+    let mut digest = Sha256::new();
+    digest.update(&bytes);
+    digest.update(compat.finish().to_le_bytes());
+    let key = hex::encode(digest.finalize());
+
+    let stem: String = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "hook".to_string())
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cache_dir = Path::new(WASM_CACHE_DIR);
+    let cache_file = cache_dir.join(format!("{}-{}.cwasm", stem, &key[..16]));
+
+    if cache_file.is_file() {
+        // SAFETY: the file was written by this binary's own serialize() below and
+        // its name carries the engine compatibility hash; a bad file errors out.
+        match unsafe { Component::deserialize_file(engine, &cache_file) } {
+            Ok(component) => {
+                info!("[wasm] using compiled cache {}", cache_file.display());
+                return Ok(component);
+            }
+            Err(e) => {
+                warn!(
+                    "[wasm] compiled cache {} unusable, recompiling: {:#}",
+                    cache_file.display(),
+                    e
+                );
+                let _ = fs::remove_file(&cache_file);
+            }
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let component = Component::from_binary(engine, &bytes)?;
+    info!(
+        "[wasm] compiled {} in {} ms",
+        path.display(),
+        started.elapsed().as_millis()
+    );
+
+    match component.serialize() {
+        Ok(serialized) => {
+            let write = || -> std::io::Result<()> {
+                fs::create_dir_all(cache_dir)?;
+                // Drop older caches of the same hook so /data doesn't fill up.
+                let prefix = format!("{}-", stem);
+                for entry in fs::read_dir(cache_dir)?.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with(&prefix) && name.ends_with(".cwasm") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+                let tmp = cache_file.with_extension("tmp");
+                fs::write(&tmp, &serialized)?;
+                fs::rename(&tmp, &cache_file)
+            };
+            match write() {
+                Ok(()) => info!(
+                    "[wasm] saved compiled cache {} ({} kB)",
+                    cache_file.display(),
+                    serialized.len() / 1024
+                ),
+                Err(e) => warn!("[wasm] could not save compiled cache: {}", e),
+            }
+        }
+        Err(e) => warn!("[wasm] could not serialize compiled component: {:#}", e),
+    }
+
+    Ok(component)
+}
+
 pub struct WasmScriptEngine {
     engine: Engine,
     component: Component,
@@ -644,7 +737,7 @@ impl WasmScriptEngine {
         let script_id = script_id_from_path(&path);
         let hooks_dir = hooks_dir.as_ref().to_path_buf();
 
-        let component = Component::from_file(&engine, &path)
+        let component = load_component_cached(&engine, &path)
             .with_context(|| format!("[wasm] loading wasm component {}", path.display()))?;
 
         let mut linker = Linker::<ScriptState>::new(&engine);
