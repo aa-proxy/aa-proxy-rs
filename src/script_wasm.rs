@@ -582,6 +582,7 @@ const WASM_CACHE_KEY_LEN: usize = 16;
 
 /// True if `name` is a compiled cache file of the hook `stem` and of no other
 /// hook: `obd-<key>.cwasm` belongs to `obd`, `obd-extra-<key>.cwasm` doesn't.
+/// Also matches `<stem>-<key>.tmp` left behind by an interrupted write.
 fn is_wasm_cache_file_of(name: &str, stem: &str) -> bool {
     let Some(rest) = name
         .strip_prefix(stem)
@@ -589,7 +590,10 @@ fn is_wasm_cache_file_of(name: &str, stem: &str) -> bool {
     else {
         return false;
     };
-    let Some(key) = rest.strip_suffix(".cwasm") else {
+    let Some(key) = rest
+        .strip_suffix(".cwasm")
+        .or_else(|| rest.strip_suffix(".tmp"))
+    else {
         return false;
     };
     key.len() == WASM_CACHE_KEY_LEN && key.bytes().all(|b| b.is_ascii_hexdigit())
@@ -692,6 +696,11 @@ mod wasm_cache_tests {
         assert!(!is_wasm_cache_file_of("obd-0123.cwasm", "obd"));
         assert!(!is_wasm_cache_file_of("obd-0123456789abcdeg.cwasm", "obd"));
         assert!(!is_wasm_cache_file_of(&format!("obd-{key}.wasm"), "obd"));
+        assert!(is_wasm_cache_file_of(&format!("obd-{key}.tmp"), "obd"));
+        assert!(!is_wasm_cache_file_of(
+            &format!("obd-extra-{key}.tmp"),
+            "obd"
+        ));
     }
 }
 
