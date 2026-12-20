@@ -34,6 +34,11 @@ const FAST_RESEND_WINDOW: Duration = Duration::from_secs(20);
 /// The sun's elevation (degrees) below which it is night: sunset/sunrise, accounting for the
 /// refraction and the sun's radius.
 const SUNSET_ELEVATION_DEG: f64 = -0.833;
+/// The head unit's last position, used for `auto` after a restart until the head unit reports
+/// one again (its GPS may need a while for the first fix).
+const LOCATION_FILE: &str = "/data/aa-proxy-rs/night-mode-location";
+/// The saved position is updated when the car moved more than this (degrees, about 5 km).
+const LOCATION_SAVE_MIN_CHANGE_DEG: f64 = 0.05;
 
 /// The phone asked for SENSOR_NIGHT_MODE in this session.
 static REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -71,8 +76,13 @@ pub fn sensor_requested() {
 /// Remember the head unit's position, used by `auto` without `night_mode_location`.
 pub fn update_hu_location(latitude_e7: i32, longitude_e7: i32) {
     let pos = (latitude_e7 as f64 / 1e7, longitude_e7 as f64 / 1e7);
-    if let Ok(mut loc) = HU_LOCATION.lock() {
-        *loc = Some(pos);
+    let first = match HU_LOCATION.lock() {
+        Ok(mut loc) => loc.replace(pos).is_none(),
+        Err(_) => false,
+    };
+    if first {
+        // the injector may be waiting for a position: send the state now, not in 30 s
+        WAKE.notify_one();
     }
 }
 
@@ -123,7 +133,7 @@ pub fn current_is_night(mode: NightMode, location: &str) -> Option<bool> {
         NightMode::Day => Some(false),
         NightMode::Night => Some(true),
         NightMode::Auto => {
-            let pos = parse_location(location).or_else(|| HU_LOCATION.lock().ok().and_then(|l| *l));
+            let pos = parse_location(location).or_else(hu_location);
             let (lat, lon) = pos?;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -152,6 +162,51 @@ pub fn night_mode_batch_packet(sensor_ch: u8, is_night: bool) -> Result<Packet, 
     })
 }
 
+fn hu_location() -> Option<(f64, f64)> {
+    HU_LOCATION.lock().ok().and_then(|l| *l)
+}
+
+/// Loads the position saved in an earlier run and uses it until the head unit reports one.
+async fn load_saved_location() -> Option<(f64, f64)> {
+    let pos = parse_location(tokio::fs::read_to_string(LOCATION_FILE).await.ok()?.trim())?;
+    if let Ok(mut loc) = HU_LOCATION.lock() {
+        if loc.is_none() {
+            *loc = Some(pos);
+            info!(
+                "{} using the last saved position {:.2},{:.2} until the head unit reports one",
+                NAME, pos.0, pos.1
+            );
+        }
+    }
+    Some(pos)
+}
+
+/// Saves the head unit's position (rounded to about 1 km) when it moved enough since the
+/// last save, so the flash is written rarely.
+async fn save_location_if_moved(saved: &mut Option<(f64, f64)>) {
+    let Some(pos) = hu_location() else {
+        return;
+    };
+    if saved.is_some_and(|s| {
+        (s.0 - pos.0).abs() < LOCATION_SAVE_MIN_CHANGE_DEG
+            && (s.1 - pos.1).abs() < LOCATION_SAVE_MIN_CHANGE_DEG
+    }) {
+        return;
+    }
+    // remembered even if the write fails, so a read-only /data doesn't log every 30 s
+    *saved = Some(pos);
+    let path = std::path::Path::new(LOCATION_FILE);
+    if let Some(dir) = path.parent() {
+        let _ = tokio::fs::create_dir_all(dir).await;
+    }
+    if let Err(e) = tokio::fs::write(path, format!("{:.2},{:.2}\n", pos.0, pos.1)).await {
+        warn!(
+            "{} cannot save the position to {}: {}",
+            NAME, LOCATION_FILE, e
+        );
+    }
+}
+
 /// How long the injector waits before checking and sending the state again.
 fn next_check_interval() -> Duration {
     let requested_at = REQUESTED_AT.lock().ok().and_then(|at| *at);
@@ -170,8 +225,10 @@ pub fn spawn_injector(
 ) {
     tokio::spawn(async move {
         let mut warned_no_position = false;
+        let mut saved_location = load_saved_location().await;
         loop {
             let _ = tokio::time::timeout(next_check_interval(), WAKE.notified()).await;
+            save_location_if_moved(&mut saved_location).await;
 
             if !REQUESTED.load(Ordering::Relaxed) {
                 continue;

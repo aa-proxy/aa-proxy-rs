@@ -411,8 +411,11 @@ night_mode_location = "52.23,21.01" # latitude,longitude for "auto"; empty: the 
 
 `auto` makes the map dark between sunset and sunrise, computed from `night_mode_location` (or the
 position the head unit reports, if it has GPS) and the current time, so the device needs the right
-time. `day` and `night` force one theme. If the head unit has its own night mode sensor, these
-settings override it. Changes apply after an Android Auto reconnect.
+time. The head unit's position is saved (rounded to about 1 km) in
+`/data/aa-proxy-rs/night-mode-location` and used after a restart until the head unit reports it
+again, so the theme is right from the start. `day` and `night` force one theme. If the head unit
+has its own night mode sensor, these settings override it. Changes apply after an Android Auto
+reconnect.
 
 ## Troubleshooting
 Sometimes deleting the system Bluetooth cache at /var/lib/bluetooth and restarting bluetoothd fixes persistent issues with device connectivity.
