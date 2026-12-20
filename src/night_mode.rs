@@ -18,14 +18,19 @@ use protobuf::Message;
 use simplelog::*;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::{Mutex, Notify};
 
 const NAME: &str = "<i><bright-black> night_mode: </>";
 
-/// How often the sun's position is checked.
+/// How often the state is checked and sent again.
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Right after the phone's request the state is sent again this often ...
+const FAST_RESEND_INTERVAL: Duration = Duration::from_secs(2);
+/// ... for this long: Android Auto may not apply a value that arrives right after its request,
+/// before its UI is up.
+const FAST_RESEND_WINDOW: Duration = Duration::from_secs(20);
 /// The sun's elevation (degrees) below which it is night: sunset/sunrise, accounting for the
 /// refraction and the sun's radius.
 const SUNSET_ELEVATION_DEG: f64 = -0.833;
@@ -36,6 +41,8 @@ static REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_SENT: AtomicU8 = AtomicU8::new(0);
 /// Wakes the injector to send the current state right away.
 static WAKE: Notify = Notify::const_new();
+/// When the phone requested SENSOR_NIGHT_MODE in this session.
+static REQUESTED_AT: StdMutex<Option<Instant>> = StdMutex::new(None);
 /// Last position reported by the head unit (latitude, longitude).
 static HU_LOCATION: StdMutex<Option<(f64, f64)>> = StdMutex::new(None);
 
@@ -46,12 +53,18 @@ type SharedSensorChannel = Arc<Mutex<Option<u8>>>;
 pub fn session_started() {
     REQUESTED.store(false, Ordering::Relaxed);
     LAST_SENT.store(0, Ordering::Relaxed);
+    if let Ok(mut at) = REQUESTED_AT.lock() {
+        *at = None;
+    }
 }
 
 /// The phone requested SENSOR_NIGHT_MODE: send the current state as soon as possible.
 pub fn sensor_requested() {
     REQUESTED.store(true, Ordering::Relaxed);
     LAST_SENT.store(0, Ordering::Relaxed);
+    if let Ok(mut at) = REQUESTED_AT.lock() {
+        *at = Some(Instant::now());
+    }
     WAKE.notify_one();
 }
 
@@ -139,8 +152,17 @@ pub fn night_mode_batch_packet(sensor_ch: u8, is_night: bool) -> Result<Packet, 
     })
 }
 
-/// Sends the day/night state to the phone after it asked for SENSOR_NIGHT_MODE, then again
-/// whenever it changes.
+/// How long the injector waits before checking and sending the state again.
+fn next_check_interval() -> Duration {
+    let requested_at = REQUESTED_AT.lock().ok().and_then(|at| *at);
+    match requested_at {
+        Some(at) if at.elapsed() < FAST_RESEND_WINDOW => FAST_RESEND_INTERVAL,
+        _ => CHECK_INTERVAL,
+    }
+}
+
+/// Sends the day/night state to the phone after it asked for SENSOR_NIGHT_MODE: every
+/// FAST_RESEND_INTERVAL during FAST_RESEND_WINDOW, then every CHECK_INTERVAL.
 pub fn spawn_injector(
     config: SharedConfig,
     tx: SharedPacketSender,
@@ -149,7 +171,7 @@ pub fn spawn_injector(
     tokio::spawn(async move {
         let mut warned_no_position = false;
         loop {
-            let _ = tokio::time::timeout(CHECK_INTERVAL, WAKE.notified()).await;
+            let _ = tokio::time::timeout(next_check_interval(), WAKE.notified()).await;
 
             if !REQUESTED.load(Ordering::Relaxed) {
                 continue;
@@ -170,10 +192,10 @@ pub fn spawn_injector(
             };
             warned_no_position = false;
 
+            // Sent every time, not only on a change: a head unit sends its sensor batches
+            // regularly too, and a value Android Auto missed at the start is corrected soon.
             let value = if is_night { 2 } else { 1 };
-            if LAST_SENT.load(Ordering::Relaxed) == value {
-                continue;
-            }
+            let changed = LAST_SENT.load(Ordering::Relaxed) != value;
 
             let channel = *sensor_channel.lock().await;
             let sender = tx.lock().await.clone();
@@ -184,12 +206,15 @@ pub fn spawn_injector(
                 Ok(pkt) => {
                     if sender.send(pkt).await.is_ok() {
                         LAST_SENT.store(value, Ordering::Relaxed);
-                        info!(
-                            "{} injecting NIGHT_MODE: {} (mode: {:?})",
-                            NAME,
-                            if is_night { "night" } else { "day" },
-                            mode
-                        );
+                        let state = if is_night { "night" } else { "day" };
+                        if changed {
+                            info!(
+                                "{} injecting NIGHT_MODE: {} (mode: {:?})",
+                                NAME, state, mode
+                            );
+                        } else {
+                            debug!("{} sending NIGHT_MODE again: {}", NAME, state);
+                        }
                     }
                 }
                 Err(e) => error!("{} cannot build the night mode batch: {}", NAME, e),
