@@ -39,6 +39,9 @@ const SUNSET_ELEVATION_DEG: f64 = -0.833;
 const LOCATION_FILE: &str = "/data/aa-proxy-rs/night-mode-location";
 /// The saved position is updated when the car moved more than this (degrees, about 5 km).
 const LOCATION_SAVE_MIN_CHANGE_DEG: f64 = 0.05;
+/// A system time before this (2026-01-01 00:00 UTC) is not real: boards without an RTC start
+/// in 1970 until the Companion app or the web interface sets the time.
+const MIN_VALID_UNIX_SECS: f64 = 1_767_225_600.0;
 
 /// The phone asked for SENSOR_NIGHT_MODE in this session.
 static REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -126,7 +129,8 @@ pub fn is_night_at(unix_secs: f64, lat_deg: f64, lon_deg: f64) -> bool {
     sun_elevation_deg(unix_secs, lat_deg, lon_deg) < SUNSET_ELEVATION_DEG
 }
 
-/// Whether the map should be dark now, or None if it can't be decided (`off`, or no position).
+/// Whether the map should be dark now, or None if it can't be decided (`off`, no position, or
+/// the system time is not set yet).
 pub fn current_is_night(mode: NightMode, location: &str) -> Option<bool> {
     match mode {
         NightMode::Off => None,
@@ -135,13 +139,29 @@ pub fn current_is_night(mode: NightMode, location: &str) -> Option<bool> {
         NightMode::Auto => {
             let pos = parse_location(location).or_else(hu_location);
             let (lat, lon) = pos?;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()?
-                .as_secs_f64();
+            let now = system_time_secs().filter(|now| clock_is_set(*now))?;
             Some(is_night_at(now, lat, lon))
         }
     }
+}
+
+fn system_time_secs() -> Option<f64> {
+    Some(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64(),
+    )
+}
+
+fn clock_is_set(unix_secs: f64) -> bool {
+    unix_secs >= MIN_VALID_UNIX_SECS
+}
+
+/// The system time was set (web interface / Companion app): send the state now, as `auto`
+/// may have been waiting for a real time.
+pub fn system_time_changed() {
+    WAKE.notify_one();
 }
 
 pub fn night_mode_batch_packet(sensor_ch: u8, is_night: bool) -> Result<Packet, protobuf::Error> {
@@ -225,6 +245,7 @@ pub fn spawn_injector(
 ) {
     tokio::spawn(async move {
         let mut warned_no_position = false;
+        let mut warned_no_clock = false;
         let mut saved_location = load_saved_location().await;
         loop {
             let _ = tokio::time::timeout(next_check_interval(), WAKE.notified()).await;
@@ -237,6 +258,15 @@ pub fn spawn_injector(
                 let cfg = config.read().await;
                 (cfg.night_mode, cfg.night_mode_location.clone())
             };
+            if mode == NightMode::Auto && !system_time_secs().is_some_and(clock_is_set) {
+                // Don't guess from a 1970 clock: Android Auto keeps its own theme meanwhile.
+                if !warned_no_clock {
+                    info!("{} the system time is not set yet, waiting for it", NAME);
+                    warned_no_clock = true;
+                }
+                continue;
+            }
+            warned_no_clock = false;
             let Some(is_night) = current_is_night(mode, &location) else {
                 if mode == NightMode::Auto && !warned_no_position {
                     warn!(
@@ -319,6 +349,13 @@ mod tests {
         assert!(is_night_at(at(11.0), 69.65, 18.96));
         // Southern hemisphere summer, Sydney midday (02:00 UTC = 13:00 local)
         assert!(!is_night_at(at(2.0), -33.87, 151.21));
+    }
+
+    #[test]
+    fn clock_from_1970_is_not_set() {
+        assert!(!clock_is_set(19.9));
+        assert!(!clock_is_set(1_700_000_000.0));
+        assert!(clock_is_set(DEC21_0000_UTC));
     }
 
     #[test]

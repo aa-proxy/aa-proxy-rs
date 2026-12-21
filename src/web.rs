@@ -2527,6 +2527,7 @@ pub async fn set_time_handler(body: RawBody) -> impl IntoResponse {
     }
 
     info!("{} 🕰️ system time set to: <b>{}</>", NAME, utc);
+    crate::night_mode::system_time_changed();
     (StatusCode::OK, format!("System time set to {utc}")).into_response()
 }
 
