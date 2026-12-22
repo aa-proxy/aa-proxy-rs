@@ -2527,8 +2527,37 @@ pub async fn set_time_handler(body: RawBody) -> impl IntoResponse {
     }
 
     info!("{} 🕰️ system time set to: <b>{}</>", NAME, utc);
+    save_time_to_rtc().await;
     crate::night_mode::system_time_changed();
     (StatusCode::OK, format!("System time set to {utc}")).into_response()
+}
+
+/// Writes the system time to the hardware clock (UTC), if the board has one (e.g. an I2C RTC
+/// enabled with `dtoverlay=i2c-rtc,<chip>` on a Raspberry Pi), so the time is right after the
+/// next power-up, before the Companion app sets it.
+async fn save_time_to_rtc() {
+    if !std::path::Path::new("/dev/rtc0").exists() {
+        return;
+    }
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::process::Command::new("hwclock")
+            .args(["-w", "-u"])
+            .output(),
+    )
+    .await;
+    match result {
+        Ok(Ok(out)) if out.status.success() => {
+            info!("{} 🕰️ system time saved to the hardware clock", NAME)
+        }
+        Ok(Ok(out)) => warn!(
+            "{} hwclock failed: {}",
+            NAME,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Ok(Err(e)) => warn!("{} failed to run hwclock: {}", NAME, e),
+        Err(_) => warn!("{} hwclock timed out", NAME),
+    }
 }
 
 async fn update_config_entry(

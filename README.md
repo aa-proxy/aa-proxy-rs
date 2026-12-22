@@ -417,6 +417,13 @@ again, so the theme is right from the start. `day` and `night` force one theme. 
 has its own night mode sensor, these settings override it. Changes apply after an Android Auto
 reconnect.
 
+Raspberry Pi boards have no real-time clock: after power-up the time is wrong until the Companion
+app sets it, so `auto` waits for it. To have the right time from the start, connect an I2C RTC
+module (e.g. DS3231: 3V3, GND, SDA = GPIO2, SCL = GPIO3) and add `dtoverlay=i2c-rtc,ds3231` (or
+`pcf8523`, `pcf85063`, ...) to `config.txt` on the boot partition. The system time is then set
+from the RTC at boot, and every time it is set (Companion app, web interface) it is also saved to
+the RTC.
+
 ## Troubleshooting
 Sometimes deleting the system Bluetooth cache at /var/lib/bluetooth and restarting bluetoothd fixes persistent issues with device connectivity.
 Consider also using "Forget" of bluetooth device in the Android phone.
