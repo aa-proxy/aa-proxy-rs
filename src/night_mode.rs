@@ -51,6 +51,8 @@ static LAST_SENT: AtomicU8 = AtomicU8::new(0);
 static WAKE: Notify = Notify::const_new();
 /// When the phone requested SENSOR_NIGHT_MODE in this session.
 static REQUESTED_AT: StdMutex<Option<Instant>> = StdMutex::new(None);
+/// The head unit's GPS timestamp was logged (once per process, for diagnostics).
+static GPS_TIME_LOGGED: AtomicBool = AtomicBool::new(false);
 /// Last position reported by the head unit (latitude, longitude).
 static HU_LOCATION: StdMutex<Option<(f64, f64)>> = StdMutex::new(None);
 
@@ -87,6 +89,59 @@ pub fn update_hu_location(latitude_e7: i32, longitude_e7: i32) {
         // the injector may be waiting for a position: send the state now, not in 30 s
         WAKE.notify_one();
     }
+}
+
+/// Converts the head unit's `LocationData.timestamp` to Unix seconds. The unit is not
+/// documented (the field is deprecated), so seconds, milliseconds and microseconds are
+/// accepted; `None` when the value is not a plausible current time.
+pub fn gps_timestamp_to_unix_secs(timestamp: u64) -> Option<f64> {
+    let t = timestamp as f64;
+    let secs = if t >= 1e15 {
+        t / 1e6
+    } else if t >= 1e12 {
+        t / 1e3
+    } else {
+        t
+    };
+    // reject garbage far in the future as well
+    (clock_is_set(secs) && secs < MIN_VALID_UNIX_SECS + 50.0 * 365.0 * 86400.0).then_some(secs)
+}
+
+/// The head unit sent a GPS timestamp with its position. Boards without an RTC start in 1970,
+/// so when the system time is not set yet, set it from GPS: `auto` then works without the
+/// Companion app. A clock that is already set is left alone.
+pub fn update_hu_gps_time(timestamp: Option<u64>) {
+    if !GPS_TIME_LOGGED.swap(true, Ordering::Relaxed) {
+        info!(
+            "{} head unit GPS timestamp: {:?} (system time: {:?})",
+            NAME,
+            timestamp,
+            system_time_secs()
+        );
+    }
+    let Some(secs) = timestamp.and_then(gps_timestamp_to_unix_secs) else {
+        return;
+    };
+    if system_time_secs().is_some_and(clock_is_set) {
+        return;
+    }
+    let ts = libc::timespec {
+        tv_sec: secs.trunc() as _,
+        tv_nsec: (secs.fract() * 1e9) as _,
+    };
+    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {
+        warn!(
+            "{} failed to set the system time from GPS: {}",
+            NAME,
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    info!(
+        "{} 🕰️ system time set from the head unit's GPS: {}",
+        NAME, secs
+    );
+    WAKE.notify_one();
 }
 
 /// Parse `night_mode_location` ("lat,lon" in degrees).
@@ -356,6 +411,16 @@ mod tests {
         assert!(!clock_is_set(19.9));
         assert!(!clock_is_set(1_700_000_000.0));
         assert!(clock_is_set(DEC21_0000_UTC));
+    }
+
+    #[test]
+    fn gps_timestamp_units() {
+        let s = 1_798_000_000u64;
+        assert_eq!(gps_timestamp_to_unix_secs(s), Some(s as f64));
+        assert_eq!(gps_timestamp_to_unix_secs(s * 1000), Some(s as f64));
+        assert_eq!(gps_timestamp_to_unix_secs(s * 1_000_000), Some(s as f64));
+        assert_eq!(gps_timestamp_to_unix_secs(0), None);
+        assert_eq!(gps_timestamp_to_unix_secs(1_000_000), None);
     }
 
     #[test]

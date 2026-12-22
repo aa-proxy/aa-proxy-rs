@@ -2643,6 +2643,7 @@ pub async fn pkt_modify_hook(
                                         loc.latitude_e7(),
                                         loc.longitude_e7(),
                                     );
+                                    crate::night_mode::update_hu_gps_time(loc.timestamp);
                                 }
                             }
                             // night mode values from the head unit itself: use ours instead
