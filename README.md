@@ -422,7 +422,8 @@ app sets it, so `auto` waits for it. To have the right time from the start, conn
 module (e.g. DS3231: 3V3, GND, SDA = GPIO2, SCL = GPIO3) and add `dtoverlay=i2c-rtc,ds3231` (or
 `pcf8523`, `pcf85063`, ...) to `config.txt` on the boot partition. The system time is then set
 from the RTC at boot, and every time it is set (Companion app, web interface) it is also saved to
-the RTC.
+the RTC. The module needs a backup battery; see https://aa-proxy.github.io/docs/rtc for the wiring,
+checks and troubleshooting.
 
 ## Troubleshooting
 Sometimes deleting the system Bluetooth cache at /var/lib/bluetooth and restarting bluetoothd fixes persistent issues with device connectivity.
