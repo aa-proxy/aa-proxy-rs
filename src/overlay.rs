@@ -453,11 +453,13 @@ fn display_overlay_id(
     }
 }
 
-/// Set at ServiceDiscoveryResponse time from `overlay_enabled`. While `false` every hook in
-/// this module returns immediately (single relaxed atomic load: no locks, no file access), so the
-/// default build behaves exactly like one without the overlay. Decided once per session on purpose:
-/// toggling mid-session would switch between re-encoded and original H.264 streams.
+/// Set at ServiceDiscoveryResponse time from overlay/HDMI pipeline configuration. While `false`
+/// every hook in this module returns immediately (single relaxed atomic load: no locks, no file
+/// access), so the default build behaves exactly like one without the overlay or HDMI output.
+/// Decided once per session on purpose: toggling mid-session would switch between re-encoded and
+/// original H.264 streams.
 static SESSION_ENABLED: AtomicBool = AtomicBool::new(false);
+static SESSION_OVERLAY_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Resolves `path` to [`DEFAULT_OVERLAY_TEXT_PATH`] when empty or whitespace-only.
 fn resolve_overlay_text_path(path: &Path) -> PathBuf {
@@ -1307,20 +1309,25 @@ fn stage2_encoder_worker_loop(stage2: &'static WorkerQueue<Stage2Job>) {
                 fallback_frame_data,
                 out_tx,
             } => {
-                let (cfg, lines) = get_cached_overlay_config_and_lines_for_channel(channel);
-                let (out_msgs, _) = encode_decoded_video_frame(
-                    channel,
-                    &timestamp_bytes,
-                    yuv,
-                    in_len,
-                    dec_dur,
-                    incoming_has_idr,
-                    &lines,
-                    &cfg,
-                    has_newer_frame_in_queue,
-                    fallback_frame_data,
-                );
-                send_media_messages_to_hu(channel, base_flags, &out_msgs, &out_tx);
+                crate::drm_output::submit_frame(channel, &yuv);
+                if overlay_enabled() {
+                    let (cfg, lines) = get_cached_overlay_config_and_lines_for_channel(channel);
+                    let (out_msgs, _) = encode_decoded_video_frame(
+                        channel,
+                        &timestamp_bytes,
+                        yuv,
+                        in_len,
+                        dec_dur,
+                        incoming_has_idr,
+                        &lines,
+                        &cfg,
+                        has_newer_frame_in_queue,
+                        fallback_frame_data,
+                    );
+                    send_media_messages_to_hu(channel, base_flags, &out_msgs, &out_tx);
+                } else {
+                    send_media_messages_to_hu(channel, base_flags, &[fallback_frame_data], &out_tx);
+                }
             }
         }
 
@@ -1354,7 +1361,7 @@ fn send_media_messages_to_hu(
 
 /// Returns `true` when the overlay is enabled for the current session (`overlay_enabled = true`).
 pub fn overlay_enabled() -> bool {
-    SESSION_ENABLED.load(Ordering::Relaxed)
+    SESSION_OVERLAY_ENABLED.load(Ordering::Relaxed)
 }
 
 /// Registers video media sink channels discovered in `ServiceDiscoveryResponse`.
@@ -1384,6 +1391,7 @@ pub fn register_video_channels_from_sdr(
     injected_display_ids: &HashMap<u8, String>,
 ) {
     SESSION_ENABLED.store(enabled, Ordering::Release);
+    SESSION_OVERLAY_ENABLED.store(enabled, Ordering::Release);
     if let Ok(mut lock) = SESSION_HW_ACCEL.lock() {
         *lock = hw_accel;
     }
@@ -1546,6 +1554,119 @@ pub fn register_video_channels_from_sdr(
     }
     if let Ok(mut map) = DISPLAY_SOURCES.lock() {
         *map = sources;
+    }
+}
+
+fn hdmi_display_selected(
+    selector: &str,
+    display_type: DisplayType,
+    injected_id: Option<&String>,
+) -> bool {
+    let selector = selector.trim();
+    if selector.is_empty() || selector.eq_ignore_ascii_case("main") {
+        return display_type == DisplayType::DISPLAY_TYPE_MAIN;
+    }
+    if selector.eq_ignore_ascii_case("cluster") {
+        return display_type == DisplayType::DISPLAY_TYPE_CLUSTER;
+    }
+    if selector.eq_ignore_ascii_case("aux") || selector.eq_ignore_ascii_case("auxiliary") {
+        return display_type == DisplayType::DISPLAY_TYPE_AUXILIARY;
+    }
+    injected_id.is_some_and(|id| id.eq_ignore_ascii_case(selector))
+}
+
+/// Registers direct DRM/KMS output as another consumer of the existing H.264 decode pipeline.
+/// With overlay disabled this enables decode only and forwards the original H.264 frame unchanged
+/// to the HU; HDMI therefore does not alter the AA stream by default.
+pub fn register_hdmi_output_from_sdr(
+    sdr: &ServiceDiscoveryResponse,
+    enabled: bool,
+    device: &Path,
+    display_selector: &str,
+    hw_accel: crate::config::OverlayHwAccel,
+    v4l2_decoder: &str,
+    v4l2_encoder: &str,
+    injected_display_ids: &HashMap<u8, String>,
+) {
+    if !enabled {
+        crate::drm_output::disable();
+        if !SESSION_OVERLAY_ENABLED.load(Ordering::Acquire) {
+            SESSION_ENABLED.store(false, Ordering::Release);
+            if let Ok(mut gates) = CHANNEL_GATES.lock() {
+                gates.clear();
+            }
+            if let Ok(mut decoders) = VIDEO_DECODERS.lock() {
+                decoders.clear();
+            }
+        }
+        return;
+    }
+
+    let channels: Vec<u8> = sdr
+        .services
+        .iter()
+        .filter_map(|svc| {
+            let ch = u8::try_from(svc.id()).ok()?;
+            let sink = svc.media_sink_service.as_ref()?;
+            let is_video = sink.available_type() == MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP
+                || !sink.video_configs.is_empty();
+            if !is_video
+                || !hdmi_display_selected(
+                    display_selector,
+                    sink.display_type(),
+                    injected_display_ids.get(&ch),
+                )
+            {
+                return None;
+            }
+            Some(ch)
+        })
+        .collect();
+
+    if channels.is_empty() {
+        warn!(
+            "HDMI DRM/KMS: no video channel matched display selector {:?}",
+            display_selector
+        );
+        return;
+    }
+    if !crate::drm_output::configure(device, channels.iter().copied()) {
+        return;
+    }
+    if SESSION_OVERLAY_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+
+    SESSION_ENABLED.store(true, Ordering::Release);
+    if let Ok(mut lock) = SESSION_HW_ACCEL.lock() {
+        *lock = hw_accel;
+    }
+    if let Ok(mut lock) = SESSION_V4L2_DEVICES.lock() {
+        *lock = if matches!(
+            hw_accel,
+            crate::config::OverlayHwAccel::Auto | crate::config::OverlayHwAccel::V4l2
+        ) {
+            crate::v4l2_m2m::probe_v4l2_codec_devices(Some(v4l2_decoder), Some(v4l2_encoder))
+        } else {
+            None
+        };
+    }
+    SESSION_CVI_ENABLED.store(false, Ordering::Release);
+    if let Ok(mut gates) = CHANNEL_GATES.lock() {
+        gates.clear();
+        if let Ok(mut decoders) = VIDEO_DECODERS.lock() {
+            decoders.clear();
+            for channel in channels {
+                gates.insert(
+                    channel,
+                    ChannelGateState {
+                        active_for_current_frame: true,
+                        pipeline_engaged: true,
+                    },
+                );
+                decoders.insert(channel, ChannelDecoderState::new(channel));
+            }
+        }
     }
 }
 
@@ -2379,6 +2500,11 @@ pub fn process_video_data_frame_with_config(
     let Some((yuv, dec_dur, incoming_has_idr)) = decode_video_access_unit(channel, h264_au) else {
         return (vec![frame_data], false);
     };
+
+    crate::drm_output::submit_frame(channel, &yuv);
+    if !overlay_enabled() {
+        return (vec![frame_data], false);
+    }
 
     encode_decoded_video_frame(
         channel,
@@ -4234,6 +4360,31 @@ mod tests {
         assert_eq!(again, out);
     }
     use super::*;
+
+    #[test]
+    fn hdmi_display_selector_matches_main_and_profile_ids() {
+        assert!(hdmi_display_selected(
+            "main",
+            DisplayType::DISPLAY_TYPE_MAIN,
+            None
+        ));
+        assert!(!hdmi_display_selected(
+            "main",
+            DisplayType::DISPLAY_TYPE_CLUSTER,
+            None
+        ));
+        let id = "aux-1".to_string();
+        assert!(hdmi_display_selected(
+            "aux-1",
+            DisplayType::DISPLAY_TYPE_AUXILIARY,
+            Some(&id)
+        ));
+        assert!(!hdmi_display_selected(
+            "aux-2",
+            DisplayType::DISPLAY_TYPE_AUXILIARY,
+            Some(&id)
+        ));
+    }
 
     #[test]
     fn test_parse_overlay_text_lines_carriage_returns_and_newlines() {

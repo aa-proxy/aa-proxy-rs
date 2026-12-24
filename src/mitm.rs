@@ -3989,6 +3989,16 @@ pub async fn pkt_modify_hook(
                 &cfg.overlay_v4l2_encoder,
                 &ctx.injected_media_profile_ids,
             );
+            crate::overlay::register_hdmi_output_from_sdr(
+                &msg,
+                cfg.hdmi_output_enabled,
+                &cfg.hdmi_output_device,
+                &cfg.hdmi_output_display,
+                cfg.overlay_hw_accel,
+                &cfg.overlay_v4l2_decoder,
+                &cfg.overlay_v4l2_encoder,
+                &ctx.injected_media_profile_ids,
+            );
 
             // Populate media tap channels from the final rewritten SDR. Ports are opened
             // lazily and only for the media sinks actually present in this SDR.

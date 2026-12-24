@@ -35,6 +35,7 @@ pub const DEFAULT_SDR_UI_OVERRIDE_FILE: &str =
 pub const DEFAULT_INJECT_DISPLAYS_FILE: &str = concat!(base_config_dir!(), "/inject-displays.toml");
 pub const DEFAULT_MAP_ALBUM_ART_FILE: &str = "/data/aa-proxy-rs/map-album-art.png";
 pub const DEFAULT_OVERLAY_TEXT_PATH: &str = "/dev/shm/overlay.json";
+pub const DEFAULT_HDMI_DRM_DEVICE: &str = "/dev/dri/card0";
 
 pub type SharedConfig = Arc<RwLock<AppConfig>>;
 pub type SharedConfigJson = Arc<RwLock<ConfigJson>>;
@@ -728,6 +729,13 @@ pub struct AppConfig {
     /// If empty, auto-detected when `overlay_hw_accel` is `auto` or `v4l2`.
     #[serde(default)]
     pub overlay_v4l2_encoder: String,
+    /// Enable direct DRM/KMS output of decoded Android Auto video to the board HDMI connector.
+    /// Disabled by default; applies on the next Android Auto session.
+    pub hdmi_output_enabled: bool,
+    /// DRM device used for direct HDMI output (normally `/dev/dri/card0` on Raspberry Pi).
+    pub hdmi_output_device: PathBuf,
+    /// Display selected for HDMI output: `main`, `cluster`, `aux`, or an injected display id.
+    pub hdmi_output_display: String,
     pub stats_interval: u16,
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub udc: Option<String>,
@@ -1280,6 +1288,9 @@ impl Default for AppConfig {
             overlay_hw_accel: OverlayHwAccel::None,
             overlay_v4l2_decoder: String::new(),
             overlay_v4l2_encoder: String::new(),
+            hdmi_output_enabled: false,
+            hdmi_output_device: DEFAULT_HDMI_DRM_DEVICE.into(),
+            hdmi_output_display: "main".to_string(),
             stats_interval: 0,
             udc: None,
             usb_stick: None,
@@ -1753,6 +1764,9 @@ impl AppConfig {
         doc["overlay_hw_accel"] = value(self.overlay_hw_accel.to_string());
         doc["overlay_v4l2_decoder"] = value(self.overlay_v4l2_decoder.trim().to_string());
         doc["overlay_v4l2_encoder"] = value(self.overlay_v4l2_encoder.trim().to_string());
+        doc["hdmi_output_enabled"] = value(self.hdmi_output_enabled);
+        doc["hdmi_output_device"] = value(self.hdmi_output_device.display().to_string());
+        doc["hdmi_output_display"] = value(self.hdmi_output_display.trim().to_string());
         doc["stats_interval"] = value(self.stats_interval as i64);
         if let Some(udc) = &self.udc {
             doc["udc"] = value(udc);

@@ -250,6 +250,27 @@ On the **Milk-V Duo S** (Sophgo SG2000/SG2002) the hardware H.264 codec is not a
 
 The Raspberry Pi Zero W and Raspberry Pi 5 images do not include the codec driver.
 
+#### Direct Raspberry Pi HDMI output
+
+For a Raspberry Pi running without a desktop, aa-proxy-rs can scan the decoded Android Auto
+video directly to a connected HDMI connector through the kernel DRM/KMS API. This reuses the
+existing display-injection H.264 decode pipeline; it does not add X11, Wayland or a second
+renderer. The feature is disabled by default and applies after the next Android Auto reconnect:
+
+```toml
+hdmi_output_enabled = true
+hdmi_output_device = "/dev/dri/card0"
+hdmi_output_display = "main" # main, cluster, aux, or an injected profile id
+overlay_hw_accel = "auto"   # recommended on Pi boards with V4L2 H.264 decode
+```
+
+A connected DRM connector and a legacy KMS-capable kernel are required. If no connector is
+available, aa-proxy-rs logs the error and leaves the Android Auto stream unchanged. HDMI output
+was not physically tested in this environment; a Raspberry Pi and HDMI display are required for
+hardware verification.
+
+The Raspberry Pi Zero W and Raspberry Pi 5 images do not include the codec driver.
+
 The V4L2 hardware encoder uses a fixed bitrate (4 Mbps) and does not use `h264_encoder_qp` (the CVI encoder uses a fixed QP taken from `h264_encoder_qp`, see above); a single slow hardware frame is dropped, and the software codec takes over only after repeated or fatal hardware errors.
 
 The content and look are controlled live by a JSON file (an [example with all keys and defaults](examples/overlay.json)).

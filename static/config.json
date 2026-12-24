@@ -753,6 +753,25 @@
           }
         },
         {
+          "title": "🖥️ Raspberry Pi HDMI output",
+          "requires": "mitm",
+          "advanced": true,
+          "values": {
+            "hdmi_output_enabled": {
+              "typ": "boolean",
+              "description": "Decode the selected Android Auto video through the existing media frame pipeline and scan it out directly to a connected DRM/KMS HDMI connector. No X11/Wayland desktop is used. Disabled by default; applies on the next Android Auto connection."
+            },
+            "hdmi_output_device": {
+              "typ": "string",
+              "description": "DRM device node used for HDMI scanout. Default: `/dev/dri/card0`."
+            },
+            "hdmi_output_display": {
+              "typ": "string",
+              "description": "Display to scan out: `main` (default), `cluster`, `aux`, or an injected display profile id such as `aux-1`."
+            }
+          }
+        },
+        {
           "title": "🔌 EV routing",
           "requires": "mitm",
           "values": {
