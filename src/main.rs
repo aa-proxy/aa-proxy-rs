@@ -1410,6 +1410,7 @@ async fn tokio_main(
         // wait for restart notification
         let session_started = Instant::now();
         let _ = need_restart.recv().await;
+        bluetooth::session_ended(session_started.elapsed());
         if session_started.elapsed() < SHORT_SESSION {
             short_sessions += 1;
         } else {

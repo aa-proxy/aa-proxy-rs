@@ -484,6 +484,17 @@ pub static BT_CONNECT_ATTEMPT_TIMEOUT_SECS: std::sync::atomic::AtomicU64 =
 
 /// bt_sco_hsp_responder: when true (and bt_sco is on), the HSP control RFCOMM stream accepted from
 /// the phone is kept open and answered by `hsp_respond` instead of being dropped. Set once at startup.
+/// The last Android Auto session lasted long enough to count as a good one.
+static LAST_SESSION_OK: AtomicBool = AtomicBool::new(false);
+/// A session at least this long counts as a good one for [`session_ended`].
+const GOOD_SESSION: Duration = Duration::from_secs(60);
+
+/// An Android Auto session ended after `duration`: the next Bluetooth connection round starts
+/// with the same phone if the session went well, and with the next phone otherwise.
+pub fn session_ended(duration: Duration) {
+    LAST_SESSION_OK.store(duration >= GOOD_SESSION, Ordering::Relaxed);
+}
+
 pub static BT_SCO_HSP_RESPONDER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -4648,7 +4659,11 @@ pub struct Bluetooth {
     aa_wireless_profile_enabled: bool,
     hu_pairing_agent: Option<AgentHandle>,
     companion_pairing_agent: Option<AgentHandle>,
+    /// Where the next connection round starts when the last session was not a good one
+    /// (round-robin, so a phone that connects but can't keep a session does not block others).
     current_index: usize,
+    /// The phone of the last successful Bluetooth connection.
+    last_connected: Option<Address>,
     dongle_mode: bool,
     adapter_alias: String,
     hu_pairing_original_alias: Option<String>,
@@ -4715,6 +4730,7 @@ pub async fn init(
         hu_pairing_agent: None,
         companion_pairing_agent: None,
         current_index: 0,
+        last_connected: None,
         dongle_mode,
         adapter_alias: alias,
         hu_pairing_original_alias: None,
@@ -5963,17 +5979,18 @@ impl Bluetooth {
                 };
 
                 if !addresses.is_empty() {
-                    info!("{} 🧲 Attempting to start an AndroidAuto phone session via bluetooth with the following devices, in this order: {:?}", NAME, Self::in_connect_order(&addresses, self.current_index));
+                    let start = self.connect_start_index(&addresses);
+                    info!("{} 🧲 Attempting to start an AndroidAuto phone session via bluetooth with the following devices, in this order: {:?}", NAME, Self::in_connect_order(&addresses, start));
                     if !self.dongle_mode {
                         let try_connect_bluetooth_addresses_retry = || async {
-                            let next_index = Bluetooth::try_connect_bluetooth_addresses(
+                            let connected = Bluetooth::try_connect_bluetooth_addresses(
                                 &adapter_cloned,
                                 &addresses,
-                                self.current_index,
+                                start,
                             )
                             .await?;
 
-                            Ok(next_index)
+                            Ok(connected)
                         };
 
                         let retry_policy = ExponentialBuilder::default()
@@ -5985,7 +6002,7 @@ impl Bluetooth {
                             ))
                             .without_max_times();
 
-                        self.current_index = try_connect_bluetooth_addresses_retry
+                        let connected = try_connect_bluetooth_addresses_retry
                             .retry(retry_policy)
                             .sleep(tokio::time::sleep)
                             .notify(
@@ -5998,6 +6015,7 @@ impl Bluetooth {
                                 },
                             )
                             .await?;
+                        self.note_connected(&addresses, connected);
                     } else {
                         for addr in addresses {
                             if let Ok(device) = adapter_cloned.device(addr) {
@@ -6154,17 +6172,18 @@ impl Bluetooth {
                 };
                 // exit if we don't have anything to connect to
                 if !addresses.is_empty() {
-                    info!("{} 🧲 Attempting to start an AndroidAuto session via bluetooth with the following devices, in this order: {:?}", NAME, Self::in_connect_order(&addresses, self.current_index));
+                    let start = self.connect_start_index(&addresses);
+                    info!("{} 🧲 Attempting to start an AndroidAuto session via bluetooth with the following devices, in this order: {:?}", NAME, Self::in_connect_order(&addresses, start));
                     if !self.dongle_mode {
                         let try_connect_bluetooth_addresses_retry = || async {
-                            let next_index = Bluetooth::try_connect_bluetooth_addresses(
+                            let connected = Bluetooth::try_connect_bluetooth_addresses(
                                 &adapter_cloned,
                                 &addresses,
-                                self.current_index,
+                                start,
                             )
                             .await?;
 
-                            Ok(next_index)
+                            Ok(connected)
                         };
 
                         let retry_policy = ExponentialBuilder::default()
@@ -6176,7 +6195,7 @@ impl Bluetooth {
                             ))
                             .without_max_times();
 
-                        self.current_index = try_connect_bluetooth_addresses_retry
+                        let connected = try_connect_bluetooth_addresses_retry
                             // Retry with exponential backoff
                             .retry(retry_policy)
                             // Sleep implementation, required if no feature has been enabled
@@ -6192,6 +6211,7 @@ impl Bluetooth {
                                 },
                             )
                             .await?;
+                        self.note_connected(&addresses, connected);
                     } else {
                         for addr in addresses {
                             if let Ok(device) = adapter_cloned.device(addr) {
@@ -6366,6 +6386,28 @@ impl Bluetooth {
         }
     }
 
+    /// Index in `addresses` to start the next connection round with: the phone of the last
+    /// session if that session went well (it is most likely the one in the car again, and
+    /// trying an absent phone first costs a page timeout of about 10 s), otherwise the next
+    /// one in the round-robin order.
+    fn connect_start_index(&self, addresses: &[Address]) -> usize {
+        if LAST_SESSION_OK.load(Ordering::Relaxed) {
+            if let Some(pos) = self
+                .last_connected
+                .and_then(|last| addresses.iter().position(|a| *a == last))
+            {
+                return pos;
+            }
+        }
+        self.current_index % addresses.len().max(1)
+    }
+
+    /// Remember the phone connected at `idx` and advance the round-robin past it.
+    fn note_connected(&mut self, addresses: &[Address], idx: usize) {
+        self.last_connected = addresses.get(idx).copied();
+        self.current_index = (idx + 1) % addresses.len().max(1);
+    }
+
     /// `addresses` in the order a connection round starting at `start` tries them.
     fn in_connect_order(addresses: &[Address], start: usize) -> Vec<Address> {
         let n = addresses.len();
@@ -6450,7 +6492,7 @@ impl Bluetooth {
                                 "{} 🔗 Successfully connected to device: {}{}",
                                 NAME, addr, dev_name
                             );
-                            return Ok((*idx + 1) % n);
+                            return Ok(*idx);
                         }
                         Ok(Err(e)) => {
                             warn!(
