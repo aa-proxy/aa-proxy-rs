@@ -517,11 +517,14 @@ fn display_overlay_id(
     }
 }
 
-/// Set at ServiceDiscoveryResponse time from `overlay_enabled`. While `false` every hook in
-/// this module returns immediately (single relaxed atomic load: no locks, no file access), so the
-/// default build behaves exactly like one without the overlay. Decided once per session on purpose:
-/// toggling mid-session would switch between re-encoded and original H.264 streams.
+/// Set at ServiceDiscoveryResponse time when the overlay or a DRM/KMS output needs the decoded
+/// video. While `false` every hook in this module returns immediately (single relaxed atomic load:
+/// no locks, no file access), so the default build behaves exactly like one without them. Decided
+/// once per session on purpose: toggling mid-session would switch between re-encoded and original
+/// H.264 streams.
 static SESSION_ENABLED: AtomicBool = AtomicBool::new(false);
+/// `overlay_enabled` at ServiceDiscoveryResponse time.
+static SESSION_OVERLAY_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Resolves `path` to [`DEFAULT_OVERLAY_TEXT_PATH`] when empty or whitespace-only.
 fn resolve_overlay_text_path(path: &Path) -> PathBuf {
@@ -782,6 +785,15 @@ pub enum EncoderBackend {
     Software(Encoder),
     V4l2(crate::v4l2_m2m::V4l2M2mEncoder),
     Cvi(crate::cvi_codec::CviEncoder),
+}
+
+/// Returns `true` if the video of `channel` is re-encoded with the overlay; `false` if it is only
+/// decoded for a DRM/KMS output and the original stream has to reach the head unit.
+fn channel_has_overlay(channel: u8) -> bool {
+    VIDEO_ENCODERS
+        .lock()
+        .map(|map| map.contains_key(&channel))
+        .unwrap_or(false)
 }
 
 /// Returns true if the channel currently decodes with a hardware decoder (V4L2 M2M or CVI).
@@ -1296,7 +1308,7 @@ fn stage1_decoder_worker_loop(
                     out_tx: job.out_tx,
                 });
             }
-            None if hw_decoder => {
+            None if hw_decoder && channel_has_overlay(job.channel) => {
                 // The hardware decoder is pipelined: no frame ready yet. Forwarding the phone's
                 // original access unit would mix two different H.264 streams, so drop it.
                 PIPELINE_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
@@ -1383,20 +1395,33 @@ fn stage2_encoder_worker_loop(stage2: &'static WorkerQueue<Stage2Job>) {
                 fallback_frame_data,
                 out_tx,
             } => {
-                let (cfg, lines) = get_cached_overlay_config_and_lines_for_channel(channel);
-                let (out_msgs, _) = encode_decoded_video_frame(
-                    channel,
-                    &timestamp_bytes,
-                    yuv,
-                    in_len,
-                    dec_dur,
-                    incoming_has_idr,
-                    &lines,
-                    &cfg,
-                    has_newer_frame_in_queue,
-                    fallback_frame_data,
-                );
-                send_media_messages_to_hu(channel, base_flags, &out_msgs, &out_tx);
+                // The outputs show the video of the phone, without the overlay. Drawing waits for
+                // the vertical blank: skip frames when it cannot keep up.
+                let show = |yuv: &YuvFrame| {
+                    if !has_newer_frame_in_queue {
+                        crate::drm_output::submit_frame(channel, yuv);
+                    }
+                };
+                if channel_has_overlay(channel) {
+                    show(&yuv);
+                    let (cfg, lines) = get_cached_overlay_config_and_lines_for_channel(channel);
+                    let (out_msgs, _) = encode_decoded_video_frame(
+                        channel,
+                        &timestamp_bytes,
+                        yuv,
+                        in_len,
+                        dec_dur,
+                        incoming_has_idr,
+                        &lines,
+                        &cfg,
+                        has_newer_frame_in_queue,
+                        fallback_frame_data,
+                    );
+                    send_media_messages_to_hu(channel, base_flags, &out_msgs, &out_tx);
+                } else {
+                    send_media_messages_to_hu(channel, base_flags, &[fallback_frame_data], &out_tx);
+                    show(&yuv);
+                }
             }
         }
 
@@ -1430,7 +1455,7 @@ fn send_media_messages_to_hu(
 
 /// Returns `true` when the overlay is enabled for the current session (`overlay_enabled = true`).
 pub fn overlay_enabled() -> bool {
-    SESSION_ENABLED.load(Ordering::Relaxed)
+    SESSION_OVERLAY_ENABLED.load(Ordering::Relaxed)
 }
 
 /// Registers video media sink channels discovered in `ServiceDiscoveryResponse`.
@@ -1460,6 +1485,7 @@ pub fn register_video_channels_from_sdr(
     injected_display_ids: &HashMap<u8, String>,
 ) {
     SESSION_ENABLED.store(enabled, Ordering::Release);
+    SESSION_OVERLAY_ENABLED.store(enabled, Ordering::Release);
     if let Ok(mut lock) = SESSION_HW_ACCEL.lock() {
         *lock = hw_accel;
     }
@@ -1623,6 +1649,101 @@ pub fn register_video_channels_from_sdr(
     if let Ok(mut map) = DISPLAY_SOURCES.lock() {
         *map = sources;
     }
+}
+
+/// Does `selector` (`main`, `cluster`, `aux` or an injected display id) mean this display?
+fn output_display_matches(
+    selector: &str,
+    display_type: DisplayType,
+    injected_id: Option<&String>,
+) -> bool {
+    match selector.trim().to_ascii_lowercase().as_str() {
+        "" | "main" => display_type == DisplayType::DISPLAY_TYPE_MAIN,
+        "cluster" => display_type == DisplayType::DISPLAY_TYPE_CLUSTER,
+        "aux" | "auxiliary" => display_type == DisplayType::DISPLAY_TYPE_AUXILIARY,
+        id => injected_id.is_some_and(|injected| injected.eq_ignore_ascii_case(id)),
+    }
+}
+
+/// Finds the video channel of the display `selector`. An injected display is preferred to one of
+/// the car.
+fn output_channel(
+    sdr: &ServiceDiscoveryResponse,
+    selector: &str,
+    injected_display_ids: &HashMap<u8, String>,
+) -> Option<u8> {
+    sdr.services
+        .iter()
+        .filter_map(|svc| {
+            let ch = u8::try_from(svc.id()).ok()?;
+            let sink = svc.media_sink_service.as_ref()?;
+            let is_video = sink.available_type() == MediaCodecType::MEDIA_CODEC_VIDEO_H264_BP
+                || !sink.video_configs.is_empty();
+            let injected_id = injected_display_ids.get(&ch);
+            (is_video && output_display_matches(selector, sink.display_type(), injected_id))
+                .then(|| (injected_id.is_none(), ch))
+        })
+        .min_by_key(|(of_the_car, _)| *of_the_car)
+        .map(|(_, ch)| ch)
+}
+
+/// Starts the HDMI output as another consumer of the decoded video. Must be called after
+/// [`register_video_channels_from_sdr`]. The head unit still gets the original H.264 stream of a
+/// channel without the overlay.
+pub fn register_hdmi_output_from_sdr(
+    sdr: &ServiceDiscoveryResponse,
+    cfg: &crate::config::AppConfig,
+    injected_display_ids: &HashMap<u8, String>,
+) {
+    use crate::config::OverlayHwAccel;
+
+    if !cfg.hdmi_output_enabled {
+        return;
+    }
+    let selector = &cfg.hdmi_output_display;
+    let Some(channel) = output_channel(sdr, selector, injected_display_ids) else {
+        warn!("overlay: no video channel for the HDMI output of display {selector:?}");
+        return;
+    };
+    if !crate::drm_output::configure(crate::drm_output::OutputConfig {
+        path: cfg.hdmi_output_device.clone(),
+        channel,
+    }) {
+        return;
+    }
+
+    if !SESSION_ENABLED.load(Ordering::Acquire) {
+        // The overlay is off, so the decoder has not been selected yet.
+        let hw_accel = cfg.overlay_hw_accel;
+        if let Ok(mut lock) = SESSION_HW_ACCEL.lock() {
+            *lock = hw_accel;
+        }
+        if let Ok(mut lock) = SESSION_V4L2_DEVICES.lock() {
+            *lock = matches!(hw_accel, OverlayHwAccel::Auto | OverlayHwAccel::V4l2)
+                .then(|| {
+                    crate::v4l2_m2m::probe_v4l2_codec_devices(
+                        Some(&cfg.overlay_v4l2_decoder),
+                        Some(&cfg.overlay_v4l2_encoder),
+                    )
+                })
+                .flatten();
+        }
+    }
+    let (Ok(mut gates), Ok(mut decoders)) = (CHANNEL_GATES.lock(), VIDEO_DECODERS.lock()) else {
+        return;
+    };
+    // Already decoded for the overlay?
+    if !decoders.contains_key(&channel) {
+        gates.insert(
+            channel,
+            ChannelGateState {
+                active_for_current_frame: true,
+                pipeline_engaged: true,
+            },
+        );
+        decoders.insert(channel, ChannelDecoderState::new(channel));
+    }
+    SESSION_ENABLED.store(true, Ordering::Release);
 }
 
 /// Returns `true` if `channel` is a registered H.264 video channel.
@@ -2448,6 +2569,11 @@ pub fn process_video_data_frame_with_config(
     let Some((yuv, dec_dur, incoming_has_idr)) = decode_video_access_unit(channel, h264_au) else {
         return (vec![frame_data], false);
     };
+
+    crate::drm_output::submit_frame(channel, &yuv);
+    if !channel_has_overlay(channel) {
+        return (vec![frame_data], false);
+    }
 
     encode_decoded_video_frame(
         channel,
@@ -4474,6 +4600,51 @@ mod tests {
         ] {
             assert_eq!(patch_v4l2_annex_b_for_car_hu(au.clone()), au);
         }
+    }
+
+    #[test]
+    fn output_display_selector_matches_types_and_profile_ids() {
+        let id = "aux-1".to_string();
+        let main = DisplayType::DISPLAY_TYPE_MAIN;
+        let aux = DisplayType::DISPLAY_TYPE_AUXILIARY;
+        assert!(output_display_matches("main", main, None));
+        assert!(!output_display_matches("main", aux, Some(&id)));
+        assert!(output_display_matches("Aux", aux, None));
+        assert!(output_display_matches("AUX-1", aux, Some(&id)));
+        assert!(!output_display_matches("aux-2", aux, Some(&id)));
+    }
+
+    #[test]
+    fn output_prefers_the_injected_display() {
+        let mut sdr = ServiceDiscoveryResponse::new();
+        for id in [3, 8] {
+            let mut svc = crate::mitm::protos::Service::new();
+            svc.set_id(id);
+            let sink = svc.media_sink_service.mut_or_insert_default();
+            sink.set_display_type(DisplayType::DISPLAY_TYPE_CLUSTER);
+            sink.video_configs.push(Default::default());
+            sdr.services.push(svc);
+        }
+        let injected = HashMap::from([(8, "cluster-1".to_string())]);
+        assert_eq!(output_channel(&sdr, "cluster", &injected), Some(8));
+        assert_eq!(output_channel(&sdr, "cluster", &HashMap::new()), Some(3));
+        assert_eq!(output_channel(&sdr, "main", &HashMap::new()), None);
+    }
+
+    #[test]
+    fn output_without_overlay_keeps_the_original_stream() {
+        let _guard = lock_test_state();
+        let ch: u8 = 0x7a;
+        register_test_channel(ch);
+        VIDEO_ENCODERS.lock().unwrap().remove(&ch);
+
+        let mut encoder = Encoder::new(EncoderConfig::baseline(320, 192)).unwrap();
+        let mut msg = vec![0x00, 0x00, 0, 0, 0, 0, 0, 1, 0xE2, 0x40];
+        msg.extend_from_slice(&encoder.encode(&YuvFrame::black(320, 192)));
+        assert_eq!(
+            process_video_media_message(ch, msg.clone()),
+            (vec![msg], false)
+        );
     }
 
     #[test]

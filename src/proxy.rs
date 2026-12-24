@@ -2061,6 +2061,10 @@ pub async fn io_loop(
         monitor.abort();
         usb_monitor.abort();
 
+        // Restore the console scanout and release all per-session DRM buffers before the
+        // reconnect loop can configure another output.
+        crate::drm_output::disable();
+
         // make sure TCP connections are closed before next connection attempts
         tcp_shutdown!(md_tcp_stream);
         tcp_shutdown!(hu_tcp_stream);

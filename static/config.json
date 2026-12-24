@@ -778,6 +778,25 @@
           }
         },
         {
+          "title": "🖥️ Raspberry Pi HDMI output",
+          "requires": "mitm",
+          "advanced": true,
+          "values": {
+            "hdmi_output_enabled": {
+              "typ": "boolean",
+              "description": "Show the Android Auto video on a screen connected to the Raspberry Pi. No X11/Wayland desktop is needed and the head unit still gets the original video. Disabled by default."
+            },
+            "hdmi_output_device": {
+              "typ": "string",
+              "description": "DRM device node of the screen. Default: `/dev/dri/card0`."
+            },
+            "hdmi_output_display": {
+              "typ": "string",
+              "description": "Display to show: `main` (default), `cluster`, `aux`, or the id of an injected display such as `aux-1`."
+            }
+          }
+        },
+        {
           "title": "🔌 EV routing",
           "requires": "mitm",
           "values": {

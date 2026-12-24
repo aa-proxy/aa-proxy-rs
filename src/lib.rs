@@ -19,6 +19,7 @@ pub mod crash;
 pub mod cvi_codec;
 pub mod device_info;
 pub mod display;
+pub mod drm_output;
 pub mod ev;
 pub mod ffs_io;
 pub mod hfp_guard;

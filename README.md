@@ -288,6 +288,26 @@ Note: an incomplete or invalid JSON is not an error, but the overlay then falls 
 | `only_main_display` | `true` | Apply only to the main display; `false` shows this overlay also on the cluster/auxiliary displays that have no [overlay file of their own](#overlay-on-cluster-and-auxiliary-displays) |
 | `cap_video_fps_to_30` | `true` | Cap `VIDEO_FPS_60` to 30 in the `ServiceDiscoveryResponse` while the overlay is enabled |
 
+#### Direct HDMI output of a Raspberry Pi
+
+aa-proxy-rs can show the Android Auto video of the main or an injected display on a screen connected
+to the Raspberry Pi, without a desktop (X11 or Wayland): the decoded frames go directly to the kernel
+(DRM/KMS). The head unit still gets the original video. The feature is disabled by default and needs
+`mitm`:
+
+```toml
+hdmi_output_enabled = true
+hdmi_output_device = "/dev/dri/card0"
+hdmi_output_display = "main" # main, cluster, aux or the id of an injected display
+overlay_hw_accel = "auto"    # recommended: the default is the software H.264 decoder
+```
+
+HDMI has to be enabled in the system (the `vc4-kms-v3d` overlay in `config.txt`). The options apply
+after the next Android Auto reconnect.
+
+If no screen is connected, the error is logged and Android Auto works as usual. The image is scaled to
+the whole screen.
+
 #### Tuning the V4L2 hardware encoder
 The defaults are the safest choice for car head units. If the picture gets blurry in motion (e.g. a scrolling map), you can experiment with these keys:
 ```json
