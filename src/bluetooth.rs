@@ -5963,7 +5963,7 @@ impl Bluetooth {
                 };
 
                 if !addresses.is_empty() {
-                    info!("{} 🧲 Attempting to start an AndroidAuto phone session via bluetooth with the following devices, in this order: {:?}", NAME, addresses);
+                    info!("{} 🧲 Attempting to start an AndroidAuto phone session via bluetooth with the following devices, in this order: {:?}", NAME, Self::in_connect_order(&addresses, self.current_index));
                     if !self.dongle_mode {
                         let try_connect_bluetooth_addresses_retry = || async {
                             let next_index = Bluetooth::try_connect_bluetooth_addresses(
@@ -6154,7 +6154,7 @@ impl Bluetooth {
                 };
                 // exit if we don't have anything to connect to
                 if !addresses.is_empty() {
-                    info!("{} 🧲 Attempting to start an AndroidAuto session via bluetooth with the following devices, in this order: {:?}", NAME, addresses);
+                    info!("{} 🧲 Attempting to start an AndroidAuto session via bluetooth with the following devices, in this order: {:?}", NAME, Self::in_connect_order(&addresses, self.current_index));
                     if !self.dongle_mode {
                         let try_connect_bluetooth_addresses_retry = || async {
                             let next_index = Bluetooth::try_connect_bluetooth_addresses(
@@ -6364,6 +6364,12 @@ impl Bluetooth {
                 }
             }
         }
+    }
+
+    /// `addresses` in the order a connection round starting at `start` tries them.
+    fn in_connect_order(addresses: &[Address], start: usize) -> Vec<Address> {
+        let n = addresses.len();
+        (0..n).map(|i| addresses[(start + i) % n]).collect()
     }
 
     async fn try_connect_bluetooth_addresses(
@@ -8344,6 +8350,17 @@ impl Bluetooth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_order_starts_at_the_given_index() {
+        let a = Address::new([1, 0, 0, 0, 0, 0]);
+        let b = Address::new([2, 0, 0, 0, 0, 0]);
+        let c = Address::new([3, 0, 0, 0, 0, 0]);
+        assert_eq!(Bluetooth::in_connect_order(&[a, b, c], 0), vec![a, b, c]);
+        assert_eq!(Bluetooth::in_connect_order(&[a, b, c], 1), vec![b, c, a]);
+        assert_eq!(Bluetooth::in_connect_order(&[a, b], 3), vec![b, a]);
+        assert!(Bluetooth::in_connect_order(&[], 1).is_empty());
+    }
 
     #[test]
     fn wpa_secrets_are_not_logged() {
