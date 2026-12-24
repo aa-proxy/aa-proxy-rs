@@ -1145,12 +1145,7 @@ async fn tokio_main(
         // second event stays queued, so the *next* `need_restart.recv()` would
         // return instantly, tear down the freshly bound USB gadget in the middle
         // of the new session and restart it again.
-        loop {
-            match need_restart.try_recv() {
-                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            }
-        }
+        drain_restart_events(&mut need_restart);
         if let Some(ref mut usb) = usb {
             if let Err(e) = usb.init().await {
                 error!("{} 🔌 USB init error: {}", NAME, e);
@@ -1345,7 +1340,14 @@ async fn tokio_main(
                     };
 
                     match outcome {
-                        Some(Ok(())) => {}
+                        Some(Ok(())) => {
+                            // A restart event sent while the handshake ran belongs to the
+                            // previous session: the quick_reconnect task of that session sends
+                            // one when it exits, after unregistering HSP (hundreds of ms after
+                            // the drain at the top of this loop). Left queued it would tear
+                            // down the new session right after it starts, again and again.
+                            drain_restart_events(&mut need_restart);
+                        }
                         Some(Err(e)) => {
                             error!("{} bluetooth AA handshake error: {}", NAME, e);
                             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1440,6 +1442,16 @@ async fn tokio_main(
 
         // TODO: make proper main loop with cancelation
         cfg = restart_cfg;
+    }
+}
+
+/// Drop all queued restart events (see the callers for why they are stale).
+fn drain_restart_events(rx: &mut broadcast::Receiver<Option<Action>>) {
+    loop {
+        match rx.try_recv() {
+            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        }
     }
 }
 

@@ -8140,6 +8140,18 @@ impl Bluetooth {
             let adapter_cloned = self.adapter.clone();
             let _ = Some(tokio::spawn(async move {
                 profile_connected.store(true, Ordering::Relaxed);
+                // Restart events queued while the handshake ran come from the previous
+                // session (e.g. its own quick_reconnect task exiting): acting on one would
+                // send the phone a second WifiStartRequest right after this handshake, so it
+                // opens a new connection and breaks the session that is just starting.
+                loop {
+                    match need_restart.try_recv() {
+                        Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                            continue
+                        }
+                        Err(_) => break,
+                    }
+                }
                 loop {
                     // wait for restart notification from main loop (eg when HU disconnected)
                     let action = need_restart.recv().await;
