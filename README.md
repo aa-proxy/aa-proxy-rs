@@ -414,7 +414,9 @@ position the head unit reports, if it has GPS) and the current time, so the devi
 time. The head unit's position is saved (rounded to about 1 km) in
 `/data/aa-proxy-rs/night-mode-location` and used after a restart until the head unit reports it
 again, so the theme is right from the start. `day` and `night` force one theme. If the head unit
-has its own night mode sensor, these settings override it. Changes apply after an Android Auto
+has its own night mode sensor, these settings override it. To check whether the head unit's own sensor
+works, set `night_mode = "off"`: its values are then passed to the phone, and every change is
+logged as `head unit's own sensor reports NIGHT_MODE: day/night`. Changes apply after an Android Auto
 reconnect.
 
 Raspberry Pi boards have no real-time clock: after power-up the time is wrong until the Companion

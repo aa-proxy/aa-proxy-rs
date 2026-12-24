@@ -2634,6 +2634,11 @@ pub async fn pkt_modify_hook(
                             pkt.payload.insert(1, (message_id & 0xff) as u8);
                         }
 
+                        if proxy_type == ProxyType::HeadUnit && flow == PacketFlow::FromEndpoint {
+                            if let Some(nm) = msg.night_mode_data.first() {
+                                crate::night_mode::hu_night_mode_received(nm.night_mode());
+                            }
+                        }
                         if cfg.night_mode != NightMode::Off {
                             // the head unit's position for night_mode = "auto"
                             if proxy_type == ProxyType::HeadUnit && flow == PacketFlow::FromEndpoint

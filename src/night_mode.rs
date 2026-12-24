@@ -49,6 +49,9 @@ static REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_SENT: AtomicU8 = AtomicU8::new(0);
 /// Wakes the injector to send the current state right away.
 static WAKE: Notify = Notify::const_new();
+/// Last night mode value received from the head unit's own sensor: 0 = none, 1 = day,
+/// 2 = night.
+static HU_LAST: AtomicU8 = AtomicU8::new(0);
 /// When the phone requested SENSOR_NIGHT_MODE in this session.
 static REQUESTED_AT: StdMutex<Option<Instant>> = StdMutex::new(None);
 /// Last position reported by the head unit (latitude, longitude).
@@ -59,10 +62,24 @@ type SharedSensorChannel = Arc<Mutex<Option<u8>>>;
 
 /// A new Android Auto session started (service discovery): forget the previous one.
 pub fn session_started() {
+    HU_LAST.store(0, Ordering::Relaxed);
     REQUESTED.store(false, Ordering::Relaxed);
     LAST_SENT.store(0, Ordering::Relaxed);
     if let Ok(mut at) = REQUESTED_AT.lock() {
         *at = None;
+    }
+}
+
+/// The head unit sent a value from its own night mode sensor: log it when it changes (also
+/// with `night_mode = "off"`, to see whether and when the car switches by itself).
+pub fn hu_night_mode_received(is_night: bool) {
+    let value = if is_night { 2 } else { 1 };
+    if HU_LAST.swap(value, Ordering::Relaxed) != value {
+        info!(
+            "{} head unit's own sensor reports NIGHT_MODE: {}",
+            NAME,
+            if is_night { "night" } else { "day" }
+        );
     }
 }
 
