@@ -1118,6 +1118,8 @@ async fn tokio_main(
     // (USB/Bluetooth/handshake failure): show the error until we connect
     let mut iteration_completed = true;
     let mut led_error = false;
+    // sessions in a row that ended right after they started (see SHORT_SESSION)
+    let mut short_sessions = 0u32;
     loop {
         if shutdown_requested.load(Ordering::Relaxed) {
             info!(
@@ -1406,7 +1408,13 @@ async fn tokio_main(
             leds.set_status(LedStatus::Connected).await;
         }
         // wait for restart notification
+        let session_started = Instant::now();
         let _ = need_restart.recv().await;
+        if session_started.elapsed() < SHORT_SESSION {
+            short_sessions += 1;
+        } else {
+            short_sessions = 0;
+        }
 
         if shutdown_requested.load(Ordering::Relaxed) {
             info!(
@@ -1425,6 +1433,24 @@ async fn tokio_main(
         )
         .await;
 
+        if short_sessions >= SHORT_SESSIONS_LIMIT
+            && restart_cfg.quick_reconnect
+            && profile_connected.load(Ordering::Relaxed)
+        {
+            // Quick restarts keep failing: start over with a full Bluetooth handshake, so
+            // whatever state keeps breaking the sessions (a stale connection or event) is gone.
+            warn!(
+                "{} 🔁 {} sessions in a row ended within {:?}: dropping the Bluetooth connection for a full reconnect",
+                NAME, short_sessions, SHORT_SESSION
+            );
+            short_sessions = 0;
+            let _ = restart_tx.send(Some(Action::Stop));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while profile_connected.load(Ordering::Relaxed) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            profile_connected.store(false, Ordering::Relaxed);
+        }
         if !(restart_cfg.quick_reconnect && profile_connected.load(Ordering::Relaxed)) {
             info!(
                 "{} 📵 TCP/USB connection closed or not started, trying again...",
@@ -1444,6 +1470,11 @@ async fn tokio_main(
         cfg = restart_cfg;
     }
 }
+
+/// A session that ends sooner than this after it started counts as failed right away.
+const SHORT_SESSION: Duration = Duration::from_secs(2);
+/// After this many such sessions in a row, quick_reconnect is not used for the next one.
+const SHORT_SESSIONS_LIMIT: u32 = 3;
 
 /// Drop all queued restart events (see the callers for why they are stale).
 fn drain_restart_events(rx: &mut broadcast::Receiver<Option<Action>>) {
