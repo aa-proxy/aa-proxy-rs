@@ -481,7 +481,30 @@ fn qbuf(
     bytes_used: u32,
     length: usize,
 ) -> Result<(), std::io::Error> {
+    qbuf_with_timestamp(
+        fd,
+        buf_type,
+        is_multiplanar,
+        index,
+        bytes_used,
+        length,
+        Duration::ZERO,
+    )
+}
+
+fn qbuf_with_timestamp(
+    fd: RawFd,
+    buf_type: u32,
+    is_multiplanar: bool,
+    index: u32,
+    bytes_used: u32,
+    length: usize,
+    timestamp: Duration,
+) -> Result<(), std::io::Error> {
     let mut buf = v4l2_buffer::default();
+    // `as _`: naming `libc::time_t` is deprecated on musl
+    buf.timestamp.tv_sec = timestamp.as_secs() as _;
+    buf.timestamp.tv_usec = timestamp.subsec_micros() as _;
     buf.type_ = buf_type;
     buf.memory = V4L2_MEMORY_MMAP;
     buf.index = index;
@@ -1287,6 +1310,8 @@ pub struct V4l2M2mEncoder {
     capture_buffers: Vec<MmapBuffer>,
     available_output_indices: VecDeque<u32>,
     header_bytes: Vec<u8>,
+    started: Instant,
+    last_timestamp: Duration,
 }
 
 impl V4l2M2mEncoder {
@@ -1489,6 +1514,8 @@ impl V4l2M2mEncoder {
             capture_buffers,
             available_output_indices,
             header_bytes: Vec::new(),
+            started: Instant::now(),
+            last_timestamp: Duration::ZERO,
         };
 
         // Warm up the hardware encoder with a single blank frame to capture genuine SPS/PPS headers
@@ -1675,13 +1702,21 @@ impl V4l2M2mEncoder {
             ));
         }
 
-        if let Err(e) = qbuf(
+        // The rate control needs to know how much time passed between the frames.
+        let timestamp = self
+            .started
+            .elapsed()
+            .max(self.last_timestamp + Duration::from_micros(1));
+        self.last_timestamp = timestamp;
+
+        if let Err(e) = qbuf_with_timestamp(
             fd,
             self.output_type,
             self.is_multiplanar,
             out_idx,
             bytes_used as u32,
             out_buf.length,
+            timestamp,
         ) {
             self.available_output_indices.push_back(out_idx);
             return Err(e);
