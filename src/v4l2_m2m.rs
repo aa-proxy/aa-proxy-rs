@@ -1697,7 +1697,7 @@ impl V4l2M2mEncoder {
             cap_buf_len,
         );
 
-        Ok(encoded_bytes)
+        Ok(crate::overlay::patch_v4l2_annex_b_for_car_hu(encoded_bytes))
     }
 
     #[inline]
