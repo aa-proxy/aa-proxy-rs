@@ -166,6 +166,9 @@ pub struct ModifyContext {
     wasm_video_channels: HashSet<u8>,
     raw_vehicle_session: Option<crate::vehicle_data::Session>,
     pub(crate) sensor_channel: Option<u8>,
+    /// The head unit's sensor channel, also known when no sensor feature is enabled (only to
+    /// log the head unit's own night mode values).
+    pub(crate) hu_sensor_channel: Option<u8>,
     pub(crate) sensors: Option<Vec<Sensor>>,
     pub(crate) nav_channel: Option<u8>,
     pub(crate) audio_channels: Vec<u8>,
@@ -2425,6 +2428,19 @@ pub async fn pkt_modify_hook(
         }
     }
 
+    // the head unit's own night mode values, logged with every night_mode setting
+    if proxy_type == ProxyType::HeadUnit
+        && flow == PacketFlow::FromEndpoint
+        && ctx.hu_sensor_channel == Some(pkt.channel)
+        && message_id == SENSOR_MESSAGE_BATCH as i32
+    {
+        if let Ok(msg) = SensorBatch::parse_from_bytes(data) {
+            if let Some(nm) = msg.night_mode_data.first() {
+                crate::night_mode::hu_night_mode_received(nm.night_mode());
+            }
+        }
+    }
+
     // handling data on sensor channel
     if let Some(ch) = ctx.sensor_channel {
         if ch == pkt.channel {
@@ -2634,11 +2650,6 @@ pub async fn pkt_modify_hook(
                             pkt.payload.insert(1, (message_id & 0xff) as u8);
                         }
 
-                        if proxy_type == ProxyType::HeadUnit && flow == PacketFlow::FromEndpoint {
-                            if let Some(nm) = msg.night_mode_data.first() {
-                                crate::night_mode::hu_night_mode_received(nm.night_mode());
-                            }
-                        }
                         if cfg.night_mode != NightMode::Off {
                             // the head unit's position for night_mode = "auto"
                             if proxy_type == ProxyType::HeadUnit && flow == PacketFlow::FromEndpoint
@@ -3560,6 +3571,15 @@ pub async fn pkt_modify_hook(
                 );
             }
 
+            crate::night_mode::session_started();
+            if proxy_type == ProxyType::HeadUnit {
+                ctx.hu_sensor_channel = msg
+                    .services
+                    .iter()
+                    .find(|svc| !svc.sensor_source_service.sensors.is_empty())
+                    .map(|svc| svc.id() as u8);
+            }
+
             // save sensor channel in context
             if cfg.ev
                 || cfg.video_in_motion
@@ -3569,7 +3589,6 @@ pub async fn pkt_modify_hook(
                 || cfg.tire_pressure
                 || cfg.night_mode != NightMode::Off
             {
-                crate::night_mode::session_started();
                 if let Some(svc) = msg
                     .services
                     .iter()
@@ -4820,6 +4839,7 @@ pub async fn proxy<D: IoDeviceTrait>(
         raw_vehicle_session: (proxy_type == ProxyType::HeadUnit)
             .then(crate::vehicle_data::Session::start),
         sensor_channel: None,
+        hu_sensor_channel: None,
         sensors: None,
         input_channel: None,
         nav_channel: None,
@@ -5393,6 +5413,7 @@ mod tests {
             wasm_video_channels: HashSet::new(),
             raw_vehicle_session: None,
             sensor_channel: None,
+            hu_sensor_channel: None,
             sensors: None,
             nav_channel: None,
             audio_channels: vec![],
