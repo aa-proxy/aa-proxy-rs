@@ -428,9 +428,9 @@ the RTC. The module needs a backup battery; see https://aa-proxy.github.io/docs/
 checks and troubleshooting.
 
 The Radxa ZERO 3W image supports a DS3231 module without any configuration: connect it to the
-40-pin header (VCC = pin 1 (3V3), GND = e.g. pin 30, SDA = pin 27, SCL = pin 28; pins 3/5 are
-not available for I2C on this board) and the kernel sets the system time from it at boot. Other
-RTC chips are not supported there.
+40-pin header like on a Raspberry Pi (VCC = pin 1 (3V3), SDA = pin 3, SCL = pin 5, GND = pin 9,
+so modules made for the Pi plug on directly) and the kernel sets the system time from it at boot.
+Other RTC chips are not supported there.
 
 ## Troubleshooting
 Sometimes deleting the system Bluetooth cache at /var/lib/bluetooth and restarting bluetoothd fixes persistent issues with device connectivity.
