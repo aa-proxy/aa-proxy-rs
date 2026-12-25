@@ -16,6 +16,7 @@ use crate::packet_fragment::{
     fragment_plain_payload, openauto_continuation_fragment_payload_bytes,
     PlainPayloadFragmentOptions, DEFAULT_FIRST_FRAGMENT_PAYLOAD_BYTES,
 };
+use crate::v4l2_m2m::V4l2EncoderTuning;
 use protobuf::Message;
 use rusty_h264::{Decoder, Encoder, EncoderConfig, YuvFrame};
 use serde::{Deserialize, Serialize};
@@ -98,6 +99,13 @@ pub const H264_ENCODER_QP: u8 = 26;
 /// or a `VideoFocusNotification` arrives, avoiding unnecessary 70-120ms full I-frame spikes.
 pub const H264_ENCODER_GOP: u32 = 600;
 
+/// H.264 profile of the V4L2 hardware encoder. Android Auto negotiates Baseline
+/// (`MEDIA_CODEC_VIDEO_H264_BP`) and some head units reject anything else.
+pub const H264_ENCODER_PROFILE: H264Profile = H264Profile::Baseline;
+
+/// Bitrate of the V4L2 hardware encoder in kbit/s.
+pub const H264_ENCODER_BITRATE_KBPS: u32 = 4000;
+
 /// Only apply overlay to the main projection video channel (set `false` to apply to cluster/aux too).
 pub const ONLY_MAIN_DISPLAY: bool = true;
 
@@ -165,6 +173,39 @@ pub enum VerticalAnchor {
     Top,
     Center,
     Bottom,
+}
+
+/// H.264 profile of the V4L2 hardware encoder. Accepts (case-insensitive) `"baseline"`, `"main"`
+/// and `"high"`; `null` or an unknown value falls back to the default (`"baseline"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum H264Profile {
+    Baseline,
+    Main,
+    High,
+}
+
+impl<'de> Deserialize<'de> for H264Profile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match Option::<String>::deserialize(deserializer)? {
+            None => H264_ENCODER_PROFILE,
+            Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "baseline" => Self::Baseline,
+                "main" => Self::Main,
+                "high" => Self::High,
+                other => {
+                    warn!(
+                        "overlay: unknown h264_encoder_profile {:?}, using default",
+                        other
+                    );
+                    H264_ENCODER_PROFILE
+                }
+            },
+        })
+    }
 }
 
 impl<'de> Deserialize<'de> for HorizontalAnchor {
@@ -283,6 +324,16 @@ pub struct OverlayConfig {
     pub h264_encoder_qp: u8,
     #[serde(alias = "H264_ENCODER_GOP")]
     pub h264_encoder_gop: u32,
+    /// V4L2 hardware encoder only, like the three fields below.
+    #[serde(alias = "H264_ENCODER_PROFILE")]
+    pub h264_encoder_profile: H264Profile,
+    #[serde(alias = "H264_ENCODER_BITRATE_KBPS")]
+    pub h264_encoder_bitrate_kbps: u32,
+    /// QP range of the rate control; `null` keeps the default of the driver.
+    #[serde(alias = "H264_ENCODER_MIN_QP")]
+    pub h264_encoder_min_qp: Option<u8>,
+    #[serde(alias = "H264_ENCODER_MAX_QP")]
+    pub h264_encoder_max_qp: Option<u8>,
     #[serde(alias = "ONLY_MAIN_DISPLAY")]
     pub only_main_display: bool,
     #[serde(alias = "CAP_VIDEO_FPS_TO_30")]
@@ -321,6 +372,10 @@ impl Default for OverlayConfig {
             text_shadow_rgb: TEXT_SHADOW_RGB,
             h264_encoder_qp: H264_ENCODER_QP,
             h264_encoder_gop: H264_ENCODER_GOP,
+            h264_encoder_profile: H264_ENCODER_PROFILE,
+            h264_encoder_bitrate_kbps: H264_ENCODER_BITRATE_KBPS,
+            h264_encoder_min_qp: None,
+            h264_encoder_max_qp: None,
             only_main_display: ONLY_MAIN_DISPLAY,
             cap_video_fps_to_30: CAP_VIDEO_FPS_TO_30,
             text: String::new(),
@@ -329,6 +384,15 @@ impl Default for OverlayConfig {
 }
 
 impl OverlayConfig {
+    pub(crate) fn v4l2_encoder_tuning(&self) -> V4l2EncoderTuning {
+        V4l2EncoderTuning {
+            profile: self.h264_encoder_profile,
+            bitrate_kbps: self.h264_encoder_bitrate_kbps,
+            min_qp: self.h264_encoder_min_qp,
+            max_qp: self.h264_encoder_max_qp,
+        }
+    }
+
     /// Effective horizontal offset: `offset_x_px`, or the legacy `box_margin_right_px`.
     pub fn effective_offset_x_px(&self) -> usize {
         self.offset_x_px.unwrap_or(self.box_margin_right_px)
@@ -803,6 +867,7 @@ struct ChannelEncoderState {
     encoder: Option<EncoderBackend>,
     encoder_dims: Option<(usize, usize)>,
     encoder_qp_gop: Option<(u8, u32)>,
+    encoder_tuning: Option<V4l2EncoderTuning>,
     emitted_encoder_codec_config: bool,
     force_next_keyframe: bool,
     frames_processed: u64,
@@ -822,6 +887,7 @@ impl ChannelEncoderState {
             encoder: None,
             encoder_dims: None,
             encoder_qp_gop: None,
+            encoder_tuning: None,
             emitted_encoder_codec_config: false,
             force_next_keyframe: false,
             frames_processed: 0,
@@ -839,6 +905,7 @@ impl ChannelEncoderState {
         self.encoder = None;
         self.encoder_dims = None;
         self.encoder_qp_gop = None;
+        self.encoder_tuning = None;
         self.emitted_encoder_codec_config = false;
         self.force_next_keyframe = true;
         self.out_frame_num = 0;
@@ -853,14 +920,21 @@ impl ChannelEncoderState {
         channel: u8,
         width: usize,
         height: usize,
-        qp: u8,
-        gop: u32,
+        cfg: &OverlayConfig,
     ) -> bool {
         let dims = (width, height);
-        let qp_gop = (qp.clamp(0, 51), gop.max(1));
+        let qp_gop = (
+            cfg.h264_encoder_qp.clamp(0, 51),
+            cfg.h264_encoder_gop.max(1),
+        );
+        let tuning = cfg.v4l2_encoder_tuning();
+        // The tuning is used only by the V4L2 encoder, the others need no restart for it.
+        let tuning_changed = matches!(self.encoder, Some(EncoderBackend::V4l2(_)))
+            && self.encoder_tuning != Some(tuning);
         if self.encoder.is_none()
             || self.encoder_dims != Some(dims)
             || self.encoder_qp_gop != Some(qp_gop)
+            || tuning_changed
         {
             // Release the previous encoder first: hardware codecs have a limited number of
             // channels (e.g. one on the Sophgo CVI with the default `MaxVencChnNum=1`), so the
@@ -873,8 +947,8 @@ impl ChannelEncoderState {
                         &devs.encoder_path,
                         width,
                         height,
-                        qp_gop.0,
                         qp_gop.1,
+                        &tuning,
                     ) {
                         Ok(v4l2_enc) => {
                             info!(
@@ -934,7 +1008,9 @@ impl ChannelEncoderState {
             self.encoder = enc_backend;
             self.encoder_dims = Some(dims);
             self.encoder_qp_gop = Some(qp_gop);
-            if dims_changed {
+            self.encoder_tuning = Some(tuning);
+            // Another profile means another SPS/PPS: announce it to the head unit.
+            if dims_changed || tuning_changed {
                 self.emitted_encoder_codec_config = false;
             }
             self.force_next_keyframe = true;
@@ -1655,8 +1731,7 @@ fn observe_codec_config_encoder_only(channel: u8, parsed_dims: Option<(usize, us
         if let Some(state) = map.get_mut(&channel) {
             state.reset_encoder();
             if let Some((w, h)) = parsed_dims {
-                let _ =
-                    state.ensure_encoder(channel, w, h, cfg.h264_encoder_qp, cfg.h264_encoder_gop);
+                let _ = state.ensure_encoder(channel, w, h, &cfg);
             }
         }
     }
@@ -2127,13 +2202,7 @@ fn encode_decoded_video_frame(
     let frame_w = yuv.width;
     let frame_h = yuv.height;
 
-    if !state.ensure_encoder(
-        channel,
-        frame_w,
-        frame_h,
-        cfg.h264_encoder_qp,
-        cfg.h264_encoder_gop,
-    ) {
+    if !state.ensure_encoder(channel, frame_w, frame_h, cfg) {
         return (vec![fallback_frame_data], false);
     }
 
@@ -4366,6 +4435,32 @@ mod tests {
         au.extend_from_slice(baseline);
         let out = patch_v4l2_annex_b_for_car_hu(au);
         assert_eq!(out[6] & 0xC0, 0xC0, "constrained baseline flags");
+    }
+
+    #[test]
+    fn v4l2_encoder_options_are_parsed_and_kept() {
+        let (cfg, _) = parse_overlay_payload(
+            r#"{"h264_encoder_profile": "High", "h264_encoder_bitrate_kbps": 10000,
+                "h264_encoder_min_qp": 18, "h264_encoder_max_qp": 30}"#,
+        );
+        let expected = V4l2EncoderTuning {
+            profile: H264Profile::High,
+            bitrate_kbps: 10_000,
+            min_qp: Some(18),
+            max_qp: Some(30),
+        };
+        assert_eq!(cfg.v4l2_encoder_tuning(), expected);
+
+        // The web UI writes the whole struct back, nothing may get lost there.
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(parse_overlay_payload(&saved).0, cfg);
+
+        for raw in [
+            r#"{"h264_encoder_profile": "bogus"}"#,
+            r#"{"h264_encoder_profile": null, "h264_encoder_max_qp": null}"#,
+        ] {
+            assert_eq!(parse_overlay_payload(raw).0, OverlayConfig::default());
+        }
     }
 
     #[test]

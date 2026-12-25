@@ -13,6 +13,7 @@
 //! dramatically reducing CPU load, lowering video latency, and preventing thermal
 //! throttling inside enclosed automotive environments.
 
+use crate::overlay::H264Profile;
 use log::{debug, info, warn};
 use rusty_h264::YuvFrame;
 use std::collections::VecDeque;
@@ -68,6 +69,8 @@ pub const V4L2_CID_MPEG_VIDEO_B_FRAMES: u32 = V4L2_CID_CODEC_BASE + 202;
 pub const V4L2_CID_MPEG_VIDEO_BITRATE: u32 = V4L2_CID_CODEC_BASE + 207;
 pub const V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER: u32 = V4L2_CID_CODEC_BASE + 226;
 pub const V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME: u32 = V4L2_CID_CODEC_BASE + 229;
+pub const V4L2_CID_MPEG_VIDEO_H264_MIN_QP: u32 = V4L2_CID_CODEC_BASE + 353;
+pub const V4L2_CID_MPEG_VIDEO_H264_MAX_QP: u32 = V4L2_CID_CODEC_BASE + 354;
 pub const V4L2_CID_MPEG_VIDEO_H264_I_PERIOD: u32 = V4L2_CID_CODEC_BASE + 358;
 pub const V4L2_CID_MPEG_VIDEO_H264_LEVEL: u32 = V4L2_CID_CODEC_BASE + 359;
 pub const V4L2_CID_MPEG_VIDEO_H264_PROFILE: u32 = V4L2_CID_CODEC_BASE + 363;
@@ -1296,6 +1299,46 @@ impl Drop for V4l2M2mDecoder {
 // V4L2 M2M STATEFUL H.264 ENCODER
 // ============================================================================
 
+/// Range of `h264_encoder_bitrate_kbps`.
+pub const MIN_ENCODER_BITRATE_KBPS: u32 = 500;
+pub const MAX_ENCODER_BITRATE_KBPS: u32 = 25_000;
+
+/// Settings of [`V4l2M2mEncoder`] that can be changed in the overlay JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V4l2EncoderTuning {
+    pub profile: H264Profile,
+    pub bitrate_kbps: u32,
+    /// `None` keeps the default of the driver.
+    pub min_qp: Option<u8>,
+    pub max_qp: Option<u8>,
+}
+
+impl V4l2EncoderTuning {
+    fn profile_ctrl(&self) -> i32 {
+        match self.profile {
+            H264Profile::Baseline => V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE,
+            H264Profile::Main => V4L2_MPEG_VIDEO_H264_PROFILE_MAIN,
+            H264Profile::High => V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
+        }
+    }
+
+    fn bitrate_ctrl(&self) -> i32 {
+        let kbps = self
+            .bitrate_kbps
+            .clamp(MIN_ENCODER_BITRATE_KBPS, MAX_ENCODER_BITRATE_KBPS);
+        kbps as i32 * 1000
+    }
+
+    /// `(MIN_QP, MAX_QP)` controls to set. A maximum below the minimum is raised to it.
+    fn qp_ctrls(&self) -> (Option<i32>, Option<i32>) {
+        let min = self.min_qp.map(|qp| i32::from(qp.min(51)));
+        let max = self
+            .max_qp
+            .map(|qp| i32::from(qp.min(51)).max(min.unwrap_or(0)));
+        (min, max)
+    }
+}
+
 pub struct V4l2M2mEncoder {
     file: File,
     path: PathBuf,
@@ -1319,8 +1362,8 @@ impl V4l2M2mEncoder {
         path: &Path,
         width: usize,
         height: usize,
-        _qp: u8,
         gop: u32,
+        tuning: &V4l2EncoderTuning,
     ) -> Result<Self, std::io::Error> {
         let file = OpenOptions::new()
             .read(true)
@@ -1416,10 +1459,10 @@ impl V4l2M2mEncoder {
         )?;
 
         // 3. Set H.264 encoding controls for Car Head Unit compatibility
-        // Baseline profile
+        // Profile (Baseline by default, the only one every head unit supports)
         let mut ctrl = v4l2_control {
             id: V4L2_CID_MPEG_VIDEO_H264_PROFILE,
-            value: V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE,
+            value: tuning.profile_ctrl(),
         };
         let _ = xioctl(fd, VIDIOC_S_CTRL, &mut ctrl);
 
@@ -1438,10 +1481,29 @@ impl V4l2M2mEncoder {
         ctrl.value = 1;
         let _ = xioctl(fd, VIDIOC_S_CTRL, &mut ctrl);
 
-        // Bitrate (default 4 Mbps for Android Auto)
+        // Bitrate
         ctrl.id = V4L2_CID_MPEG_VIDEO_BITRATE;
-        ctrl.value = 4_000_000;
+        ctrl.value = tuning.bitrate_ctrl();
         let _ = xioctl(fd, VIDIOC_S_CTRL, &mut ctrl);
+
+        // QP range of the rate control, only when configured
+        let (min_qp, max_qp) = tuning.qp_ctrls();
+        for (id, name, value) in [
+            (V4L2_CID_MPEG_VIDEO_H264_MIN_QP, "minimum", min_qp),
+            (V4L2_CID_MPEG_VIDEO_H264_MAX_QP, "maximum", max_qp),
+        ] {
+            let Some(value) = value else { continue };
+            let mut ctrl = v4l2_control { id, value };
+            if xioctl(fd, VIDIOC_S_CTRL, &mut ctrl) != 0 {
+                warn!(
+                    "v4l2_m2m: encoder {} rejected the {} QP {}: {}",
+                    path.display(),
+                    name,
+                    value,
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
 
         // 4. Request and map OUTPUT buffers
         let mut req_out = v4l2_requestbuffers::default();
@@ -1492,11 +1554,15 @@ impl V4l2M2mEncoder {
         }
 
         info!(
-            "v4l2_m2m: encoder {} initialized for {}x{} (GOP={}, Baseline, 0 B-frames, multiplanar: {})",
+            "v4l2_m2m: encoder {} initialized for {}x{} (GOP={}, {:?} profile, {} kbps, QP min={:?} max={:?}, 0 B-frames, multiplanar: {})",
             path.display(),
             width,
             height,
             gop,
+            tuning.profile,
+            tuning.bitrate_ctrl() / 1000,
+            min_qp,
+            max_qp,
             is_multiplanar
         );
 
@@ -1849,6 +1915,28 @@ pub fn extract_sps_pps_annex_b(data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_encoder_tuning_ctrls() {
+        // The defaults must keep what was hardcoded before the options were added.
+        let default = crate::overlay::OverlayConfig::default().v4l2_encoder_tuning();
+        assert_eq!(
+            default.profile_ctrl(),
+            V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE
+        );
+        assert_eq!(default.bitrate_ctrl(), 4_000_000);
+        assert_eq!(default.qp_ctrls(), (None, None));
+
+        let tuning = V4l2EncoderTuning {
+            profile: H264Profile::High,
+            bitrate_kbps: 1_000_000,
+            min_qp: Some(30),
+            max_qp: Some(20),
+        };
+        assert_eq!(tuning.profile_ctrl(), V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
+        assert_eq!(tuning.bitrate_ctrl(), 25_000_000);
+        assert_eq!(tuning.qp_ctrls(), (Some(30), Some(30)));
+    }
 
     #[test]
     fn test_v4l2_struct_sizes() {

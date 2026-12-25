@@ -250,7 +250,7 @@ On the **Milk-V Duo S** (Sophgo SG2000/SG2002) the hardware H.264 codec is not a
 
 The Raspberry Pi Zero W and Raspberry Pi 5 images do not include the codec driver.
 
-The V4L2 hardware encoder uses a fixed bitrate (4 Mbps) and does not use `h264_encoder_qp` (the CVI encoder uses a fixed QP taken from `h264_encoder_qp`, see above); a single slow hardware frame is dropped, and the software codec takes over only after repeated or fatal hardware errors.
+The V4L2 hardware encoder is controlled by its bitrate (4 Mbps by default) and does not use `h264_encoder_qp` (the CVI encoder uses a fixed QP taken from `h264_encoder_qp`, see above); a single slow hardware frame is dropped, and the software codec takes over only after repeated or fatal hardware errors.
 
 The content and look are controlled live by a JSON file (an [example with all keys and defaults](examples/overlay.json)).
 It is re-read at most every `poll_interval_ms`, so any change, including setting `"text"` to `""`, is applied on the next video frame without reconnecting.
@@ -282,8 +282,24 @@ Note: an incomplete or invalid JSON is not an error, but the overlay then falls 
 | `max_display_lines`, `max_line_chars` | `14`, `42` | Truncation limits |
 | `h264_encoder_qp` | `26` | Fixed quantizer (0-51); lower = better quality and higher bitrate |
 | `h264_encoder_gop` | `600` | Keyframe interval in frames (extra IDRs are still produced on demand) |
+| `h264_encoder_profile` | `"baseline"` | V4L2 hardware encoder only: `"baseline"`, `"main"` or `"high"`, see [below](#tuning-the-v4l2-hardware-encoder) |
+| `h264_encoder_bitrate_kbps` | `4000` | V4L2 hardware encoder only: target bitrate (500-25000) |
+| `h264_encoder_min_qp`, `h264_encoder_max_qp` | `null` | V4L2 hardware encoder only: QP range of the rate control (0-51); `null` keeps the default of the driver (20 and 51 on the Raspberry Pi) |
 | `only_main_display` | `true` | Apply only to the main display; `false` shows this overlay also on the cluster/auxiliary displays that have no [overlay file of their own](#overlay-on-cluster-and-auxiliary-displays) |
 | `cap_video_fps_to_30` | `true` | Cap `VIDEO_FPS_60` to 30 in the `ServiceDiscoveryResponse` while the overlay is enabled |
+
+#### Tuning the V4L2 hardware encoder
+The defaults are the safest choice for car head units. If the picture gets blurry in motion (e.g. a scrolling map), you can experiment with these keys:
+```json
+"h264_encoder_bitrate_kbps": 10000,
+"h264_encoder_min_qp": 18,
+"h264_encoder_max_qp": 30,
+"h264_encoder_profile": "high"
+```
+* Start with the bitrate. A lower `h264_encoder_max_qp` limits the blur in motion, but the bitrate can then exceed the configured one; a lower `h264_encoder_min_qp` makes a static picture sharper. With both set to the same value the quality is constant and the bitrate setting has no effect.
+* `"main"` and `"high"` compress better, but Android Auto negotiates the Baseline profile and **some head units reject anything else**: the video freezes or the session ends. The Desktop Head Unit is more tolerant than many cars, so test it in the car. If it does not work, set `"baseline"` again and reconnect.
+
+A change restarts the encoder with a new keyframe, without reconnecting. The log line `v4l2_m2m: encoder ... initialized` shows the values in use.
 
 #### Overlay on cluster and auxiliary displays
 By default the overlay is drawn only on the main display. A cluster or auxiliary display, injected with

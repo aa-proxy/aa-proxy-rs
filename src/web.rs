@@ -42,6 +42,7 @@ use crate::script_wasm::{LoadedScript, ScriptRegistry};
 use crate::sdr_snapshot;
 use crate::sdr_ui;
 use crate::sdr_ui_preview;
+use crate::v4l2_m2m::{MAX_ENCODER_BITRATE_KBPS, MIN_ENCODER_BITRATE_KBPS};
 #[cfg(feature = "wasm-scripting")]
 use crate::wasm_hooks_web;
 #[cfg(not(feature = "wasm-scripting"))]
@@ -2352,6 +2353,10 @@ async fn overlay_put_handler(
         || c.box_opacity_percent > 100
         || c.h264_encoder_qp > 51
         || c.h264_encoder_gop == 0
+        || !(MIN_ENCODER_BITRATE_KBPS..=MAX_ENCODER_BITRATE_KBPS)
+            .contains(&c.h264_encoder_bitrate_kbps)
+        || c.h264_encoder_min_qp.unwrap_or(0) > 51
+        || c.h264_encoder_max_qp.unwrap_or(0) > 51
         || c.box_padding_x_px > 2048
         || c.box_padding_y_px > 2048
         || c.offset_x_px.unwrap_or(0) > 8192

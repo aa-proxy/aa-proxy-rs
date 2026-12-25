@@ -20,6 +20,10 @@
   "text_shadow_rgb": [0, 0, 0],
   "h264_encoder_qp": 26,
   "h264_encoder_gop": 600,
+  "h264_encoder_profile": "baseline",
+  "h264_encoder_bitrate_kbps": 4000,
+  "h264_encoder_min_qp": null,
+  "h264_encoder_max_qp": null,
   "only_main_display": true,
   "cap_video_fps_to_30": true,
   "text": "RPM: 2450\r\nOIL: 90°C"
