@@ -772,6 +772,10 @@ pub fn probe_v4l2_codec_devices(
 // V4L2 M2M STATEFUL H.264 DECODER
 // ============================================================================
 
+/// How long [`V4l2M2mDecoder::decode`] waits for the current frame after it got a late one.
+/// Decoding a frame takes about 4 ms on the Raspberry Pi.
+const DECODER_CATCH_UP_MS: libc::c_int = 8;
+
 pub struct V4l2M2mDecoder {
     file: File,
     path: PathBuf,
@@ -1086,9 +1090,10 @@ impl V4l2M2mDecoder {
 
         // 3. Dequeue a decoded frame from CAPTURE with brief polling
         let poll_start = Instant::now();
-        let (cap_idx, _bytesused, _flags) = loop {
+        let mut waited = false;
+        let mut cap_idx = loop {
             match dqbuf(fd, self.capture_type, self.is_multiplanar) {
-                Ok(res) => break (res.0 as usize, res.1 as usize, res.2),
+                Ok(res) => break res.0 as usize,
                 Err(err) => {
                     if err.raw_os_error() != Some(libc::EAGAIN) {
                         return Err(err);
@@ -1096,6 +1101,7 @@ impl V4l2M2mDecoder {
                     if poll_start.elapsed() > Duration::from_millis(45) {
                         return Ok(None);
                     }
+                    waited = true;
                     let mut pfd = libc::pollfd {
                         fd,
                         events: libc::POLLIN,
@@ -1105,6 +1111,29 @@ impl V4l2M2mDecoder {
                 }
             }
         };
+
+        // A frame that was ready without waiting belongs to an earlier access unit whose decode()
+        // call timed out. Returning it would keep the video one frame behind from now on, and
+        // leave the last frame of an animation in the decoder. Give the frame submitted above a
+        // moment to finish and return the newest one.
+        loop {
+            match dqbuf(fd, self.capture_type, self.is_multiplanar) {
+                Ok((newer_idx, _, _)) => {
+                    self.requeue_capture(cap_idx);
+                    cap_idx = newer_idx as usize;
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EAGAIN) && !waited => {
+                    waited = true;
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    unsafe { libc::poll(&mut pfd, 1, DECODER_CATCH_UP_MS) };
+                }
+                Err(_) => break,
+            }
+        }
 
         let w = self.width;
         let h = self.height;
@@ -1203,17 +1232,20 @@ impl V4l2M2mDecoder {
         };
 
         // Re-queue the CAPTURE buffer for subsequent decodes
-        let cap_buf_len = self.capture_buffers[cap_idx].length;
+        self.requeue_capture(cap_idx);
+
+        Ok(yuv_result)
+    }
+
+    fn requeue_capture(&self, cap_idx: usize) {
         let _ = qbuf(
-            fd,
+            self.file.as_raw_fd(),
             self.capture_type,
             self.is_multiplanar,
             cap_idx as u32,
             0,
-            cap_buf_len,
+            self.capture_buffers[cap_idx].length,
         );
-
-        Ok(yuv_result)
     }
 
     #[inline]
