@@ -213,6 +213,9 @@ struct DrmDevice {
     width: usize,
     height: usize,
     pitch: usize,
+    rotation: u16,
+    scaling: bool,
+    last_unscaled_mismatch: Option<(usize, usize)>,
     flip_errors: FlipErrors,
 }
 
@@ -370,7 +373,7 @@ unsafe impl Send for DrmDevice {}
 unsafe impl Sync for DrmDevice {}
 
 impl DrmDevice {
-    fn open(file: File) -> std::io::Result<Self> {
+    fn open(file: File, config: &OutputConfig, rotation: u16) -> std::io::Result<Self> {
         let fd = file.as_raw_fd();
 
         let mut res = CardResources::default();
@@ -492,6 +495,9 @@ impl DrmDevice {
             width,
             height,
             pitch,
+            rotation,
+            scaling: config.scaling,
+            last_unscaled_mismatch: None,
             flip_errors: FlipErrors::default(),
         })
     }
@@ -504,9 +510,46 @@ impl DrmDevice {
         }
         let y_stride = src_w;
         let uv_stride = src_w / 2;
+        let rotated_width = if matches!(self.rotation, 90 | 270) {
+            src_h
+        } else {
+            src_w
+        };
+        let rotated_height = if matches!(self.rotation, 90 | 270) {
+            src_w
+        } else {
+            src_h
+        };
+        let (
+            unscaled_source_x,
+            unscaled_target_x,
+            unscaled_copy_width,
+            unscaled_source_y,
+            unscaled_target_y,
+            unscaled_copy_height,
+        ) = unscaled_copy_window(rotated_width, rotated_height, self.width, self.height);
+        let rotation = self.rotation;
+        let scaling = self.scaling;
         let width = self.width;
         let height = self.height;
         let pitch = self.pitch;
+        let unscaled_mismatch = !scaling && (rotated_width != width || rotated_height != height);
+        if unscaled_mismatch {
+            let dimensions = (rotated_width, rotated_height);
+            if self.last_unscaled_mismatch != Some(dimensions) {
+                warn!(
+                    "{} scaling is off and the {}x{} image does not match the {}x{} screen: it is centered, clipped or surrounded by black",
+                    NAME,
+                    rotated_width,
+                    rotated_height,
+                    width,
+                    height
+                );
+                self.last_unscaled_mismatch = Some(dimensions);
+            }
+        } else {
+            self.last_unscaled_mismatch = None;
+        }
         let target_fb_id = {
             let target = if self.active_front {
                 &mut self.back
@@ -517,17 +560,46 @@ impl DrmDevice {
             for y in 0..height {
                 let dst_row = y * pitch;
                 for x in 0..width {
-                    let sx = x * src_w / width;
-                    let sy = y * src_h / height;
+                    let coords = if scaling {
+                        Some(match rotation {
+                            90 => (y * src_w / height, src_h - 1 - x * src_h / width),
+                            180 => (
+                                src_w - 1 - x * src_w / width,
+                                src_h - 1 - y * src_h / height,
+                            ),
+                            270 => (src_w - 1 - y * src_w / height, x * src_h / width),
+                            _ => (x * src_w / width, y * src_h / height),
+                        })
+                    } else if x < unscaled_target_x
+                        || x >= unscaled_target_x + unscaled_copy_width
+                        || y < unscaled_target_y
+                        || y >= unscaled_target_y + unscaled_copy_height
+                    {
+                        None
+                    } else {
+                        let rotated_x = x - unscaled_target_x + unscaled_source_x;
+                        let rotated_y = y - unscaled_target_y + unscaled_source_y;
+                        Some(match rotation {
+                            90 => (rotated_y, src_h - 1 - rotated_x),
+                            180 => (src_w - 1 - rotated_x, src_h - 1 - rotated_y),
+                            270 => (src_w - 1 - rotated_y, rotated_x),
+                            _ => (rotated_x, rotated_y),
+                        })
+                    };
                     let off = dst_row + x * 4;
-                    let yy = frame.y[sy * y_stride + sx] as i32;
-                    let uu = frame.u[(sy / 2) * uv_stride + sx / 2] as i32 - 128;
-                    let vv = frame.v[(sy / 2) * uv_stride + sx / 2] as i32 - 128;
-                    let c = yy - 16;
-                    let r = ((298 * c + 409 * vv + 128) >> 8).clamp(0, 255) as u8;
-                    let g = ((298 * c - 100 * uu - 208 * vv + 128) >> 8).clamp(0, 255) as u8;
-                    let b = ((298 * c + 516 * uu + 128) >> 8).clamp(0, 255) as u8;
-                    dst[off..off + 4].copy_from_slice(&[b, g, r, 0xff]);
+                    let pixel = if let Some((sx, sy)) = coords {
+                        let yy = frame.y[sy * y_stride + sx] as i32;
+                        let uu = frame.u[(sy / 2) * uv_stride + sx / 2] as i32 - 128;
+                        let vv = frame.v[(sy / 2) * uv_stride + sx / 2] as i32 - 128;
+                        let c = yy - 16;
+                        let r = ((298 * c + 409 * vv + 128) >> 8).clamp(0, 255) as u8;
+                        let g = ((298 * c - 100 * uu - 208 * vv + 128) >> 8).clamp(0, 255) as u8;
+                        let b = ((298 * c + 516 * uu + 128) >> 8).clamp(0, 255) as u8;
+                        [b, g, r, 0xff]
+                    } else {
+                        [0, 0, 0, 0xff]
+                    };
+                    dst[off..off + 4].copy_from_slice(&pixel);
                 }
             }
             target.fb_id
@@ -664,6 +736,26 @@ fn drm_error(stage: &str, err: std::io::Error) -> std::io::Error {
     std::io::Error::new(err.kind(), format!("{stage}: {err}"))
 }
 
+/// Centers an unscaled image on the target. Returns the first source column, the first target
+/// column and the number of columns to copy, then the same for the rows.
+pub(crate) fn unscaled_copy_window(
+    rotated_width: usize,
+    rotated_height: usize,
+    target_width: usize,
+    target_height: usize,
+) -> (usize, usize, usize, usize, usize, usize) {
+    let copy_width = rotated_width.min(target_width);
+    let copy_height = rotated_height.min(target_height);
+    (
+        (rotated_width - copy_width) / 2,
+        (target_width - copy_width) / 2,
+        copy_width,
+        (rotated_height - copy_height) / 2,
+        (target_height - copy_height) / 2,
+        copy_height,
+    )
+}
+
 fn ioctl_fd<T>(fd: RawFd, request: libc::c_ulong, data: &mut T) -> std::io::Result<()> {
     // `libc::Ioctl` is `c_ulong` on glibc but `c_int` on musl; the kernel only looks at the
     // lower 32 bits of the request, so the cast is lossless.
@@ -684,6 +776,9 @@ pub struct OutputConfig {
     pub path: PathBuf,
     /// Video channel to show.
     pub channel: u8,
+    /// Clockwise, in degrees.
+    pub rotation: u16,
+    pub scaling: bool,
 }
 
 /// Replaces the active output. Returns `false` if it does not work.
@@ -693,13 +788,22 @@ pub fn configure(config: OutputConfig) -> bool {
     };
     // Close the previous one first: a card has only one master.
     *output = None;
-    match open_card(&config.path).and_then(|file| DrmDevice::open(file)) {
+    let rotation = match config.rotation {
+        0 | 90 | 180 | 270 => config.rotation,
+        invalid => {
+            warn!("{} unsupported rotation {}; using 0 degrees", NAME, invalid);
+            0
+        }
+    };
+    match open_card(&config.path).and_then(|file| DrmDevice::open(file, &config, rotation)) {
         Ok(device) => {
             info!(
-                "{} <green>output enabled</>: {}x{} on {}",
+                "{} <green>output enabled</>: {}x{} rotation={} scaling={} on {}",
                 NAME,
                 device.width,
                 device.height,
+                device.rotation,
+                device.scaling,
                 config.path.display()
             );
             *output = Some(ConfiguredOutput {
@@ -807,5 +911,21 @@ mod tests {
         let c = 235 - 16;
         assert_eq!(((298 * c + 128) >> 8).clamp(0, 255), 255);
         assert_eq!(((298 * 0 + 128) >> 8).clamp(0, 255), 0);
+    }
+
+    #[test]
+    fn unscaled_copy_leaves_black_remainder_for_smaller_crop() {
+        assert_eq!(
+            unscaled_copy_window(380, 1260, 400, 1280),
+            (0, 10, 380, 0, 10, 1260)
+        );
+    }
+
+    #[test]
+    fn unscaled_copy_clips_larger_crop_to_target() {
+        assert_eq!(
+            unscaled_copy_window(420, 1300, 400, 1280),
+            (10, 0, 400, 10, 0, 1280)
+        );
     }
 }

@@ -793,6 +793,15 @@
             "hdmi_output_display": {
               "typ": "string",
               "description": "Display to show: `main` (default), `cluster`, `aux`, or the id of an injected display such as `aux-1`."
+            },
+            "hdmi_output_rotation": {
+              "typ": "integer",
+              "enum": [0, 90, 180, 270],
+              "description": "Clockwise rotation of the image in degrees. Default: 0."
+            },
+            "hdmi_output_scaling": {
+              "typ": "boolean",
+              "description": "Scale the image to the whole screen. If disabled, it is centered without scaling. Default: true."
             }
           }
         },

@@ -299,6 +299,8 @@ to the Raspberry Pi, without a desktop (X11 or Wayland): the decoded frames go d
 hdmi_output_enabled = true
 hdmi_output_device = "/dev/dri/card0"
 hdmi_output_display = "main" # main, cluster, aux or the id of an injected display
+hdmi_output_rotation = 0     # clockwise: 0, 90, 180 or 270 degrees
+hdmi_output_scaling = true   # scale the image to the whole screen
 overlay_hw_accel = "auto"    # recommended: the default is the software H.264 decoder
 ```
 
@@ -311,8 +313,9 @@ overlay yourself elsewhere in the file, aa-proxy-rs leaves it alone. This needs 
 the HDMI driver; updating an older one is enough, the SD card does not have to be flashed again.
 The other HDMI options apply after the next Android Auto reconnect.
 
-If no screen is connected, the error is logged and Android Auto works as usual. The image is scaled to
-the whole screen.
+If no screen is connected, the error is logged and Android Auto works as usual. Without scaling the
+image is centered on the screen: a smaller one is surrounded by black, a larger one is clipped on the
+edges, and a warning is logged when the sizes differ.
 
 #### Tuning the V4L2 hardware encoder
 The defaults are the safest choice for car head units. If the picture gets blurry in motion (e.g. a scrolling map), you can experiment with these keys:

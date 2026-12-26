@@ -1708,6 +1708,8 @@ pub fn register_hdmi_output_from_sdr(
     if !crate::drm_output::configure(crate::drm_output::OutputConfig {
         path: cfg.hdmi_output_device.clone(),
         channel,
+        rotation: cfg.hdmi_output_rotation,
+        scaling: cfg.hdmi_output_scaling,
     }) {
         return;
     }
