@@ -866,6 +866,15 @@ pub struct AppConfig {
     /// Default: false.
     #[serde(default)]
     pub early_md_wait_for_car: bool,
+    /// With early_md_tls and early_md_refresh_secs: keep the phone connected while waiting for
+    /// the car. Right after the early TLS handshake the phone gets AUTH_COMPLETE (normally the
+    /// car's; the phone ignores pings before it), then an encrypted PING_REQUEST every this many
+    /// seconds, and its own pings are answered. Its SERVICE_DISCOVERY_REQUEST is held for the
+    /// car, and the car's AUTH_COMPLETE is dropped, so the car sees the usual order. The phone
+    /// is reconnected only when it stops answering for 5 intervals or closes the socket.
+    /// 0 = off. Default: 0.
+    #[serde(default)]
+    pub early_md_keepalive_secs: u64,
     pub stop_on_disconnect: bool,
     pub waze_lht_workaround: bool,
     /// Synthesize a roundabout exit angle and substitute ROUNDABOUT_ENTER_AND_EXIT_CW/CCW
@@ -1363,6 +1372,7 @@ impl Default for AppConfig {
             early_md_tls: false,
             early_md_refresh_secs: 0,
             early_md_wait_for_car: false,
+            early_md_keepalive_secs: 0,
             stop_on_disconnect: false,
             waze_lht_workaround: false,
             roundabout_angle_synthesis_enabled: false,
@@ -1848,6 +1858,7 @@ impl AppConfig {
         doc["early_md_tls"] = value(self.early_md_tls);
         doc["early_md_refresh_secs"] = value(self.early_md_refresh_secs as i64);
         doc["early_md_wait_for_car"] = value(self.early_md_wait_for_car);
+        doc["early_md_keepalive_secs"] = value(self.early_md_keepalive_secs as i64);
         doc["stop_on_disconnect"] = value(self.stop_on_disconnect);
         doc["waze_lht_workaround"] = value(self.waze_lht_workaround);
         doc["roundabout_angle_synthesis_enabled"] = value(self.roundabout_angle_synthesis_enabled);

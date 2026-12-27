@@ -4579,6 +4579,110 @@ pub async fn early_md_tls_handshake(
     Ok((ssl_conn, mem_buf))
 }
 
+/// Phone keepalive while waiting for the car (see AppConfig::early_md_keepalive_secs): an
+/// encrypted control-channel PING_REQUEST (or PING_RESPONSE) frame for the phone, on the early
+/// TLS session.
+#[cfg(not(feature = "io-uring"))]
+pub fn early_md_ping_frame(
+    conn: &mut AaConnection,
+    mem_buf: &mut SslMemBuf,
+    response: bool,
+    timestamp: i64,
+) -> Result<Vec<u8>> {
+    let (msg_type, body) = if response {
+        let mut msg = protos::PingResponse::new();
+        msg.set_timestamp(timestamp);
+        (MESSAGE_PING_RESPONSE as u16, msg.write_to_bytes()?)
+    } else {
+        let mut msg = protos::PingRequest::new();
+        msg.set_timestamp(timestamp);
+        (MESSAGE_PING_REQUEST as u16, msg.write_to_bytes()?)
+    };
+    let mut plain = msg_type.to_be_bytes().to_vec();
+    plain.extend_from_slice(&body);
+    conn.encrypt(&plain, mem_buf)
+        .map_err(|e| format!("SSL encrypt: {e}"))?;
+    let payload = mem_buf.drain_outgoing();
+    let len = payload.len();
+    if len > u16::MAX as usize {
+        return Err(format!("keepalive frame too large: {} bytes", len).into());
+    }
+    let mut frame = Vec::with_capacity(HEADER_LENGTH + len);
+    frame.extend_from_slice(&[
+        0x00,
+        ENCRYPTED | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
+        (len >> 8) as u8,
+        len as u8,
+    ]);
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+/// Phone keepalive (see AppConfig::early_md_keepalive_secs): the plaintext AUTH_COMPLETE frame
+/// the car normally sends the phone after TLS.
+#[cfg(not(feature = "io-uring"))]
+pub fn early_md_auth_complete_frame() -> Result<Vec<u8>> {
+    let mut msg = protos::AuthResponse::new();
+    msg.set_status(0);
+    let body = msg.write_to_bytes()?;
+    let len = 2 + body.len();
+    let mut frame = Vec::with_capacity(HEADER_LENGTH + len);
+    frame.extend_from_slice(&[
+        0x00,
+        FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
+        (len >> 8) as u8,
+        len as u8,
+    ]);
+    frame.extend_from_slice(&0x0004u16.to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+/// Phone refresh: an encrypted BYEBYE_REQUEST (USER_SELECTION) for the phone on the early TLS
+/// session, so it ends its session cleanly before it is reconnected (as AAWireless does).
+#[cfg(not(feature = "io-uring"))]
+pub fn early_md_byebye_frame(conn: &mut AaConnection, mem_buf: &mut SslMemBuf) -> Result<Vec<u8>> {
+    let mut msg = ByeByeRequest::new();
+    msg.set_reason(ByeByeReason::USER_SELECTION);
+    let mut plain = (ControlMessageType::MESSAGE_BYEBYE_REQUEST as u16)
+        .to_be_bytes()
+        .to_vec();
+    plain.extend_from_slice(&msg.write_to_bytes()?);
+    conn.encrypt(&plain, mem_buf)
+        .map_err(|e| format!("SSL encrypt: {e}"))?;
+    let payload = mem_buf.drain_outgoing();
+    let len = payload.len();
+    if len > u16::MAX as usize {
+        return Err(format!("bye-bye frame too large: {} bytes", len).into());
+    }
+    let mut frame = Vec::with_capacity(HEADER_LENGTH + len);
+    frame.extend_from_slice(&[
+        0x00,
+        ENCRYPTED | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
+        (len >> 8) as u8,
+        len as u8,
+    ]);
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+/// Decrypts one frame payload the phone sent on the early TLS session (keepalive).
+#[cfg(not(feature = "io-uring"))]
+pub fn early_md_decrypt(
+    conn: &mut AaConnection,
+    mem_buf: &mut SslMemBuf,
+    flags: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    if flags & ENCRYPTED == ENCRYPTED {
+        Ok(conn
+            .decrypt(payload, mem_buf)
+            .map_err(|e| format!("SSL decrypt: {e}"))?)
+    } else {
+        Ok(payload.to_vec())
+    }
+}
+
 // ssl_builder is now in ssl_rustls.rs
 
 /// runtime musl detection
@@ -4722,6 +4826,7 @@ pub async fn proxy<D: IoDeviceTrait>(
     ws_event_tx: BroadcastSender<ServerEvent>,
     early_version_response: Option<Packet>,
     early_md_tls: Option<(AaConnection, SslMemBuf)>,
+    early_md_held: Option<Vec<Packet>>,
 ) -> Result<()> {
     let cfg = config.read().await.clone();
     let passthrough = !cfg.mitm || cfg.runtime_mitm_failed;
@@ -5045,6 +5150,20 @@ pub async fn proxy<D: IoDeviceTrait>(
         }
     }
 
+    // Early AUTH_COMPLETE (see AppConfig::early_md_keepalive_secs): the phone already got
+    // AUTH_COMPLETE from io_loop, so the car's own one is dropped, and what the phone sent
+    // since (its SERVICE_DISCOVERY_REQUEST first) is held until then, so the car sees the
+    // usual order.
+    let mut md_released = early_md_held.is_none();
+    let mut md_held: VecDeque<Packet> = early_md_held.unwrap_or_default().into();
+    if !md_released {
+        info!(
+            "{} 🔐 the phone got AUTH_COMPLETE early; holding {} phone message(s) until the car's AUTH_COMPLETE",
+            get_name(proxy_type),
+            md_held.len()
+        );
+    }
+
     // main data processing/transfer loop
     let mut ctx = ModifyContext {
         #[cfg(feature = "wasm-scripting")]
@@ -5160,6 +5279,18 @@ pub async fn proxy<D: IoDeviceTrait>(
         }
         // handling data from opposite device's thread, which needs to be transmitted
         Some(mut pkt) = rx.recv() => {
+            if !md_released
+                && pkt.channel == 0
+                && pkt.payload.get(0..2) == Some(&[0x00u8, 0x04u8][..])
+            {
+                md_released = true;
+                info!(
+                    "{} 🔐 dropped the car's AUTH_COMPLETE (the phone got one early); passing on {} held phone message(s)",
+                    get_name(proxy_type),
+                    md_held.len()
+                );
+                continue;
+            }
             #[cfg(feature = "wasm-scripting")]
             if let Some(source) = local_audio_source.as_mut() {
                 let (stop, _) = source.observe(&pkt, false);
@@ -5478,7 +5609,14 @@ pub async fn proxy<D: IoDeviceTrait>(
         }
 
         // handling input data from the reader thread
-        Some(mut pkt) = rxr.recv() => {
+        Some((mut pkt, predecrypted)) = async {
+            if md_released {
+                if let Some(held) = md_held.pop_front() {
+                    return Some((held, true));
+                }
+            }
+            rxr.recv().await.map(|p| (p, false))
+        } => {
             let _ = pkt_debug(proxy_type, HexdumpLevel::RawInput, hex_requested, &pkt, &cfg, Some(&ctx.debug_channel_kinds)).await;
             ssl_trace_record_packet(
                 proxy_type,
@@ -5490,8 +5628,22 @@ pub async fn proxy<D: IoDeviceTrait>(
                 &mut ssl_trace_media_throttle,
                 false,
             );
-            match pkt.decrypt_payload(&mut mem_buf, &mut ssl_conn).await {
+            let decrypted = if predecrypted {
+                Ok(())
+            } else {
+                pkt.decrypt_payload(&mut mem_buf, &mut ssl_conn).await
+            };
+            match decrypted {
                 Ok(_) => {
+                    if !md_released {
+                        info!(
+                            "{} 🔐 holding a phone message on channel {} until the car's AUTH_COMPLETE",
+                            get_name(proxy_type),
+                            pkt.channel
+                        );
+                        md_held.push_back(pkt);
+                        continue;
+                    }
                     #[cfg(feature = "wasm-scripting")]
                     if let Some(source) = local_audio_source.as_mut() {
                         let (stop, consume) = source.observe(&pkt, true);

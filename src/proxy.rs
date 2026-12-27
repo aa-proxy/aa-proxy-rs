@@ -737,6 +737,233 @@ async fn phone_socket_closed(stream: Option<&TokioTcpStream>) -> bool {
     }
 }
 
+/// Resolves when the phone's socket is readable (keepalive); never resolves without a socket.
+#[cfg(not(feature = "io-uring"))]
+async fn phone_readable(stream: Option<&TokioTcpStream>) -> std::io::Result<()> {
+    match stream {
+        Some(stream) => stream.readable().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Writes all of `data` to the phone through a shared reference (keepalive).
+#[cfg(not(feature = "io-uring"))]
+async fn phone_write_all(stream: &TokioTcpStream, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        stream.writable().await?;
+        match stream.try_write(data) {
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "io-uring"))]
+fn keepalive_timestamp() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+/// Phone keepalive state while waiting for the car (see AppConfig::early_md_keepalive_secs).
+#[cfg(not(feature = "io-uring"))]
+struct PhoneKeepalive {
+    buf: Vec<u8>,
+    /// What the phone sent besides pings (after an early AUTH_COMPLETE: its
+    /// SERVICE_DISCOVERY_REQUEST), decrypted, for the MD proxy to pass on to the car.
+    held: Vec<Packet>,
+    byebye_acked: bool,
+    sent: u64,
+    pongs: u64,
+    last_answer: Instant,
+}
+
+#[cfg(not(feature = "io-uring"))]
+impl PhoneKeepalive {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            held: Vec::new(),
+            byebye_acked: false,
+            sent: 0,
+            pongs: 0,
+            last_answer: Instant::now(),
+        }
+    }
+
+    /// A ping frame for the phone, encrypted on the early TLS session.
+    fn frame(
+        tls: &mut (crate::ssl::AaConnection, crate::ssl::SslMemBuf),
+        response: bool,
+    ) -> Result<Vec<u8>> {
+        crate::mitm::early_md_ping_frame(&mut tls.0, &mut tls.1, response, keepalive_timestamp())
+    }
+
+    async fn ping(
+        &mut self,
+        stream: &TokioTcpStream,
+        tls: &mut (crate::ssl::AaConnection, crate::ssl::SslMemBuf),
+    ) -> Result<()> {
+        let frame = Self::frame(tls, false)?;
+        phone_write_all(stream, &frame).await?;
+        self.sent += 1;
+        Ok(())
+    }
+
+    /// Reads what the phone sent and handles every complete frame. Ok(false): the phone closed.
+    async fn read(
+        &mut self,
+        stream: &TokioTcpStream,
+        tls: &mut (crate::ssl::AaConnection, crate::ssl::SslMemBuf),
+    ) -> Result<bool> {
+        let mut tmp = [0u8; 4096];
+        match stream.try_read(&mut tmp) {
+            Ok(0) => return Ok(false),
+            Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(true),
+            Err(e) => return Err(e.into()),
+        }
+        loop {
+            if self.buf.len() < crate::mitm::HEADER_LENGTH {
+                return Ok(true);
+            }
+            let flags = self.buf[1];
+            if flags & crate::mitm::FRAME_TYPE_MASK != crate::mitm::FRAME_TYPE_MASK {
+                return Err(format!(
+                    "phone sent a fragmented frame during the keepalive (flags {:#04x})",
+                    flags
+                )
+                .into());
+            }
+            let len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+            if self.buf.len() < crate::mitm::HEADER_LENGTH + len {
+                return Ok(true);
+            }
+            let frame: Vec<u8> = self.buf.drain(..crate::mitm::HEADER_LENGTH + len).collect();
+            let channel = frame[0];
+            let payload = &frame[crate::mitm::HEADER_LENGTH..];
+            let plain = if flags & crate::mitm::ENCRYPTED == crate::mitm::ENCRYPTED {
+                crate::mitm::early_md_decrypt(&mut tls.0, &mut tls.1, flags, payload)?
+            } else {
+                payload.to_vec()
+            };
+            let msg = if plain.len() >= 2 {
+                u16::from_be_bytes([plain[0], plain[1]])
+            } else {
+                0
+            };
+            match (channel, msg) {
+                (0, 0x000C) => {
+                    self.pongs += 1;
+                    self.last_answer = Instant::now();
+                    if self.pongs == 1 {
+                        info!(
+                            "{} 💓 phone answered the first keepalive ping; keeping it connected until the car asks",
+                            NAME
+                        );
+                    }
+                }
+                (0, 0x0010) => {
+                    self.byebye_acked = true;
+                }
+                (0, 0x000B) => {
+                    self.last_answer = Instant::now();
+                    let reply = Self::frame(tls, true)?;
+                    phone_write_all(stream, &reply).await?;
+                }
+                _ => {
+                    info!(
+                        "{} 💓 phone sent channel {} message {:#06x} ({} bytes) during the keepalive; holding it for the car",
+                        NAME,
+                        channel,
+                        msg,
+                        plain.len()
+                    );
+                    self.held.push(Packet {
+                        channel,
+                        flags,
+                        final_length: None,
+                        payload: plain,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Before a phone refresh: tell the phone its session is over (BYEBYE_REQUEST) and wait
+    /// briefly for its BYEBYE_RESPONSE, so it starts the next session at once instead of
+    /// ignoring Bluetooth for minutes after a connection that just vanished.
+    async fn byebye(
+        &mut self,
+        stream: &TokioTcpStream,
+        tls: &mut (crate::ssl::AaConnection, crate::ssl::SslMemBuf),
+    ) {
+        let frame = match crate::mitm::early_md_byebye_frame(&mut tls.0, &mut tls.1) {
+            Ok(frame) => frame,
+            Err(e) => {
+                warn!("{} 👋 bye-bye frame failed: {}", NAME, e);
+                return;
+            }
+        };
+        if let Err(e) = phone_write_all(stream, &frame).await {
+            info!("{} 👋 couldn't send the phone BYEBYE_REQUEST: {}", NAME, e);
+            return;
+        }
+        let until = Instant::now() + Duration::from_millis(1500);
+        while !self.byebye_acked && Instant::now() < until {
+            match timeout(until - Instant::now(), stream.readable()).await {
+                Ok(Ok(())) => match self.read(stream, tls).await {
+                    Ok(true) => {}
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        info!(
+            "{} 👋 sent the phone BYEBYE_REQUEST before reconnecting it ({})",
+            NAME,
+            if self.byebye_acked {
+                "it confirmed"
+            } else {
+                "no answer"
+            }
+        );
+    }
+
+    /// Before handing the phone to the proxy: wait briefly for the answers to pings in flight,
+    /// so no half-read frame is left behind.
+    async fn drain(
+        &mut self,
+        stream: &TokioTcpStream,
+        tls: &mut (crate::ssl::AaConnection, crate::ssl::SslMemBuf),
+    ) {
+        let until = Instant::now() + Duration::from_millis(600);
+        while (self.pongs < self.sent || !self.buf.is_empty()) && Instant::now() < until {
+            match timeout(until - Instant::now(), stream.readable()).await {
+                Ok(Ok(())) => match self.read(stream, tls).await {
+                    Ok(true) => {}
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        if !self.buf.is_empty() {
+            warn!(
+                "{} 💓 {} bytes of a phone frame were left after the keepalive",
+                NAME,
+                self.buf.len()
+            );
+        }
+        info!(
+            "{} 💓 keepalive done: {} pings sent, {} answered",
+            NAME, self.sent, self.pongs
+        );
+    }
+}
+
 pub async fn io_loop(
     need_restart: BroadcastSender<Option<Action>>,
     tcp_start: Arc<Notify>,
@@ -805,6 +1032,8 @@ pub async fn io_loop(
     // can pull a still frame from a channel's cached IDR for the margins preview.
     let persistent_media_channels: SharedMediaChannels = shared_media_channels;
 
+    // continue 'session is only used by the early phone code, which io-uring builds leave out.
+    #[cfg_attr(feature = "io-uring", allow(unused_labels))]
     'session: loop {
         // reload new config
         let config = config.read().await.clone();
@@ -1123,8 +1352,13 @@ pub async fn io_loop(
 
         // Early phone-side TLS (see AppConfig::early_md_tls): finish the MITM's TLS handshake
         // with the phone now too, so the phone never waits on a car that starts late.
+        // With the keepalive on (AppConfig::early_md_keepalive_secs), the phone also gets
+        // AUTH_COMPLETE right away: it ignores pings until then.
         #[allow(unused_mut)]
         let mut early_md_tls: Option<(crate::ssl::AaConnection, crate::ssl::SslMemBuf)> = None;
+        // Some(..) once the phone got AUTH_COMPLETE early: what it sent since, for the car.
+        #[allow(unused_mut)]
+        let mut early_md_held: Option<Vec<Packet>> = None;
         #[cfg(not(feature = "io-uring"))]
         {
             if config.early_md_tls
@@ -1134,7 +1368,30 @@ pub async fn io_loop(
             {
                 if let Some(stream) = md_tcp.as_mut() {
                     match crate::mitm::early_md_tls_handshake(stream, &config).await {
-                        Ok(tls) => early_md_tls = Some(tls),
+                        Ok(tls) => {
+                            early_md_tls = Some(tls);
+                            if config.early_md_keepalive_secs > 0 {
+                                use tokio::io::AsyncWriteExt;
+                                match crate::mitm::early_md_auth_complete_frame() {
+                                    Ok(frame) => match stream.write_all(&frame).await {
+                                        Ok(()) => {
+                                            early_md_held = Some(Vec::new());
+                                            info!(
+                                                "{} 🔐 sent the phone AUTH_COMPLETE early, so it answers pings while waiting for the car",
+                                                NAME
+                                            )
+                                        }
+                                        Err(e) => warn!(
+                                            "{} 🔴 early AUTH_COMPLETE write failed: {}",
+                                            NAME, e
+                                        ),
+                                    },
+                                    Err(e) => {
+                                        warn!("{} 🔴 early AUTH_COMPLETE frame failed: {}", NAME, e)
+                                    }
+                                }
+                            }
+                        }
                         Err(e) => {
                             error!("{} 🔴 early phone TLS handshake failed: {}", NAME, e);
                             if let Some(cancel) = bridge_cancel.take() {
@@ -1222,11 +1479,55 @@ pub async fn io_loop(
                     let mut deadline =
                         phone_ready_at + crate::usb_functionfs::accessory_ready_timeout();
                     let mut watch_socket = true;
+                    let keepalive_secs = config.early_md_keepalive_secs;
+                    let keepalive_on = keepalive_secs > 0;
+                    let mut keepalive = PhoneKeepalive::new();
+                    let mut ping_tick =
+                        tokio::time::interval(Duration::from_secs(keepalive_secs.max(1)));
+                    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         let refresh_at = phone_ready_at + Duration::from_secs(refresh_secs);
                         let can_refresh = refreshes < MAX_PHONE_REFRESHES;
                         let reason: &str = tokio::select! {
                             _ = usb_accessory_ready.notified() => break,
+                            _ = ping_tick.tick(), if keepalive_on && can_refresh => {
+                                if keepalive.last_answer.elapsed()
+                                    > Duration::from_secs(5 * keepalive_secs.max(1))
+                                {
+                                    "stopped answering keepalive pings"
+                                } else {
+                                    let (Some(stream), Some(tls)) =
+                                        (md_tcp.as_ref(), early_md_tls.as_mut())
+                                    else {
+                                        break;
+                                    };
+                                    match keepalive.ping(stream, tls).await {
+                                        Ok(()) => continue,
+                                        Err(e) => {
+                                            warn!("{} 💓 keepalive ping failed: {}", NAME, e);
+                                            "failed a keepalive ping"
+                                        }
+                                    }
+                                }
+                            }
+                            r = phone_readable(md_tcp.as_ref()), if keepalive_on && can_refresh => {
+                                let (Some(stream), Some(tls)) =
+                                    (md_tcp.as_ref(), early_md_tls.as_mut())
+                                else {
+                                    break;
+                                };
+                                match r {
+                                    Ok(()) => match keepalive.read(stream, tls).await {
+                                        Ok(true) => continue,
+                                        Ok(false) => "closed its connection",
+                                        Err(e) => {
+                                            warn!("{} 💓 keepalive read failed: {}", NAME, e);
+                                            "broke the keepalive"
+                                        }
+                                    },
+                                    Err(_) => "closed its connection",
+                                }
+                            }
                             _ = tokio::time::sleep_until(deadline.into()) => {
                                 warn!(
                                     "{} ⏳ Timed out waiting for USB gadget accessory-switch signal; checking anyway",
@@ -1234,8 +1535,8 @@ pub async fn io_loop(
                                 );
                                 break;
                             }
-                            _ = tokio::time::sleep_until(refresh_at.into()), if can_refresh => "idle too long",
-                            closed = phone_socket_closed(md_tcp.as_ref()), if watch_socket && can_refresh => {
+                            _ = tokio::time::sleep_until(refresh_at.into()), if can_refresh && !keepalive_on => "idle too long",
+                            closed = phone_socket_closed(md_tcp.as_ref()), if watch_socket && can_refresh && !keepalive_on => {
                                 if closed {
                                     "closed its connection"
                                 } else {
@@ -1245,9 +1546,13 @@ pub async fn io_loop(
                                 }
                             }
                         };
+                        if let (Some(stream), Some(tls)) = (md_tcp.as_ref(), early_md_tls.as_mut())
+                        {
+                            keepalive.byebye(stream, tls).await;
+                        }
                         refreshes += 1;
                         info!(
-                            "{} 🔁 phone {} {:.1}s after its TLS handshake and the car hasn't started Android Auto: reconnecting only the phone (refresh {}/{})",
+                            "{} 🔁 phone {} {:.1}s after it connected and the car hasn't started Android Auto: reconnecting only the phone (refresh {}/{})",
                             NAME,
                             reason,
                             phone_ready_at.elapsed().as_secs_f32(),
@@ -1265,84 +1570,105 @@ pub async fn io_loop(
                                 .args(&["disassociate", &mac.to_string()])
                                 .spawn();
                         }
-                        phone_refresh.notify_one();
+                        // A reconnected phone that drops right away is retried here (counting
+                        // as a refresh) rather than restarting everything: a full restart waits
+                        // for the USB side, which leaves the phone unconnected for minutes.
+                        let (stream, (reply, tls)) = loop {
+                            phone_refresh.notify_one();
 
-                        let wait = Duration::from_secs(150);
-                        let accepted = timeout(wait, async {
-                            tcp_start.notified().await;
-                            info!(
-                                "{} 🛰️ MD TCP server: listening for the refreshed phone connection...",
-                                NAME
-                            );
-                            tcp_wait_for_connection(
-                                listener_ref!(md_listener),
-                                true,
-                                media_tap_endpoints.clone(),
-                                companion_ip.clone(),
-                            )
-                            .await
-                        })
-                        .await;
-                        let (mut stream, ip, cancel) = match accepted {
-                            Ok(Ok(v)) => v,
-                            Ok(Err(e)) => {
-                                error!("{} 🔴 refreshed phone never connected: {}", NAME, e);
-                                let _ = need_restart.send(None);
-                                continue 'session;
-                            }
-                            Err(_) => {
-                                error!(
-                                    "{} 🔴 refreshed phone never connected within {:?}",
-                                    NAME, wait
+                            let wait = Duration::from_secs(150);
+                            let accepted = timeout(wait, async {
+                                tcp_start.notified().await;
+                                info!(
+                                    "{} 🛰️ MD TCP server: listening for the refreshed phone connection...",
+                                    NAME
                                 );
-                                let _ = need_restart.send(None);
-                                continue 'session;
+                                tcp_wait_for_connection(
+                                    listener_ref!(md_listener),
+                                    true,
+                                    media_tap_endpoints.clone(),
+                                    companion_ip.clone(),
+                                )
+                                .await
+                            })
+                            .await;
+                            let (mut stream, ip, cancel) = match accepted {
+                                Ok(Ok(v)) => v,
+                                Ok(Err(e)) => {
+                                    error!("{} 🔴 refreshed phone never connected: {}", NAME, e);
+                                    let _ = need_restart.send(None);
+                                    continue 'session;
+                                }
+                                Err(_) => {
+                                    error!(
+                                        "{} 🔴 refreshed phone never connected within {:?}",
+                                        NAME, wait
+                                    );
+                                    let _ = need_restart.send(None);
+                                    continue 'session;
+                                }
+                            };
+                            client_mac = mac_from_ipv4(ip).await.unwrap_or(None);
+                            bridge_cancel = Some(cancel);
+                            let seq = tcp_phone_connection_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                            info!(
+                                "{} 🔁 refreshed phone TCP accepted; commit barrier seq={}",
+                                NAME, seq
+                            );
+                            tcp_phone_connected.notify_one();
+
+                            let step: Result<(
+                                Packet,
+                                (crate::ssl::AaConnection, crate::ssl::SslMemBuf),
+                            )> = async {
+                                let reply = early_version_exchange(&mut stream, &config).await?;
+                                let tls = crate::mitm::early_md_tls_handshake(&mut stream, &config)
+                                    .await?;
+                                if config.early_md_keepalive_secs > 0 {
+                                    use tokio::io::AsyncWriteExt;
+                                    let frame = crate::mitm::early_md_auth_complete_frame()?;
+                                    stream.write_all(&frame).await?;
+                                    info!(
+                                        "{} 🔐 sent the refreshed phone AUTH_COMPLETE early",
+                                        NAME
+                                    );
+                                }
+                                Ok((reply, tls))
+                            }
+                            .await;
+                            match step {
+                                Ok(v) => break (stream, v),
+                                Err(e) => {
+                                    error!(
+                                        "{} 🔴 refreshed phone failed the version/TLS exchange: {}",
+                                        NAME, e
+                                    );
+                                    if let Some(cancel) = bridge_cancel.take() {
+                                        cancel.cancel();
+                                    }
+                                    drop(stream);
+                                    if let Some(mac) = client_mac.take() {
+                                        let _ = Command::new("/usr/bin/hostapd_cli")
+                                            .args(&["disassociate", &mac.to_string()])
+                                            .spawn();
+                                    }
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    if refreshes >= MAX_PHONE_REFRESHES {
+                                        let _ = need_restart.send(None);
+                                        continue 'session;
+                                    }
+                                    refreshes += 1;
+                                    info!(
+                                        "{} 🔁 reconnecting the phone again (refresh {}/{})",
+                                        NAME, refreshes, MAX_PHONE_REFRESHES
+                                    );
+                                }
                             }
                         };
-                        client_mac = mac_from_ipv4(ip).await.unwrap_or(None);
-                        bridge_cancel = Some(cancel);
-                        let seq = tcp_phone_connection_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                        info!(
-                            "{} 🔁 refreshed phone TCP accepted; commit barrier seq={}",
-                            NAME, seq
-                        );
-                        tcp_phone_connected.notify_one();
-
-                        let step: Result<(
-                            Packet,
-                            (crate::ssl::AaConnection, crate::ssl::SslMemBuf),
-                        )> = async {
-                            let reply = early_version_exchange(&mut stream, &config).await?;
-                            let tls =
-                                crate::mitm::early_md_tls_handshake(&mut stream, &config).await?;
-                            Ok((reply, tls))
-                        }
-                        .await;
-                        match step {
-                            Ok((reply, tls)) => {
-                                early_version_response = Some(reply);
-                                early_md_tls = Some(tls);
-                                md_tcp = Some(stream);
-                            }
-                            Err(e) => {
-                                error!(
-                                    "{} 🔴 refreshed phone failed the version/TLS exchange: {}",
-                                    NAME, e
-                                );
-                                if let Some(cancel) = bridge_cancel.take() {
-                                    cancel.cancel();
-                                }
-                                drop(stream);
-                                if let Some(mac) = client_mac {
-                                    let _ = Command::new("/usr/bin/hostapd_cli")
-                                        .args(&["disassociate", &mac.to_string()])
-                                        .spawn();
-                                }
-                                tokio::time::sleep(Duration::from_secs(2)).await;
-                                let _ = need_restart.send(None);
-                                continue 'session;
-                            }
-                        }
+                        early_md_held = (config.early_md_keepalive_secs > 0).then(Vec::new);
+                        early_version_response = Some(reply);
+                        early_md_tls = Some(tls);
+                        md_tcp = Some(stream);
                         info!(
                             "{} 🔁 phone refreshed and ready again; still waiting for the car",
                             NAME
@@ -1351,6 +1677,17 @@ pub async fn io_loop(
                         deadline =
                             phone_ready_at + crate::usb_functionfs::accessory_ready_timeout();
                         watch_socket = true;
+                        keepalive = PhoneKeepalive::new();
+                        ping_tick.reset();
+                    }
+                    if keepalive_on && keepalive.sent > 0 {
+                        if let (Some(stream), Some(tls)) = (md_tcp.as_ref(), early_md_tls.as_mut())
+                        {
+                            keepalive.drain(stream, tls).await;
+                        }
+                    }
+                    if let Some(held) = early_md_held.as_mut() {
+                        held.append(&mut keepalive.held);
                     }
                 }
             }
@@ -1587,6 +1924,7 @@ pub async fn io_loop(
             ws_event_tx.clone(),
             None,
             None,
+            None,
         ));
         from_stream = spawn!(proxy(
             ProxyType::MobileDevice,
@@ -1610,6 +1948,7 @@ pub async fn io_loop(
             ws_event_tx.clone(),
             early_version_response.take(),
             early_md_tls.take(),
+            early_md_held.take(),
         ));
 
         // Thread for monitoring transfer

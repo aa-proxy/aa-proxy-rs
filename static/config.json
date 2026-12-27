@@ -440,6 +440,11 @@
           "description": "With early phone TLS: if the car hasn't started Android Auto this many seconds after the phone is ready, or the phone drops the connection, reconnect only the phone (new Bluetooth handshake) and keep the USB side up. 0 = off. Default: 0.",
           "advanced": true
         },
+        "early_md_keepalive_secs": {
+          "typ": "integer",
+          "description": "With early phone TLS and phone refresh: while waiting for the car, send the phone AUTH_COMPLETE right after TLS, then ping it every this many seconds so it keeps the connection open. Its first request is held for the car. The phone is reconnected only when it stops answering. 0 = off. Default: 0.",
+          "advanced": true
+        },
         "startup_delay": {
           "typ": "integer",
           "description": "Delay the launch of `aa-proxy-rs` by a specified number of seconds (range: 0–254). Default: 0. Intended for specific scenarios (e.g. non-standard head units).",
