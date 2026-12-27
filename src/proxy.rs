@@ -648,6 +648,25 @@ async fn tcp_connect_to_aa_server(addr: &str) -> Result<NativeTcpStream> {
     Ok(stream)
 }
 
+/// Phone refreshes in a row after a failed early version exchange or TLS handshake, before
+/// falling back to a full restart.
+#[cfg(not(feature = "io-uring"))]
+const MAX_EARLY_PHONE_REFRESHES: u32 = 3;
+
+/// Whether a failed early version exchange or TLS handshake may reconnect only the phone
+/// (AppConfig::early_md_refresh_secs) instead of asking main.rs for a full restart. Before the
+/// car has started the accessory (the caller checks that), main.rs is still in the USB wait and
+/// would see a restart request only when that wait ends: minutes with the long waits these
+/// options need.
+#[cfg(not(feature = "io-uring"))]
+fn early_failure_can_refresh(config: &crate::config::AppConfig, refreshes: u32) -> bool {
+    config.early_md_refresh_secs > 0
+        && refreshes < MAX_EARLY_PHONE_REFRESHES
+        && !config.bt_wireless_proxy
+        && config.wired.is_none()
+        && !config.change_usb_order
+}
+
 /// Early version exchange (see AppConfig::early_version_exchange): send the phone our own
 /// VERSION_REQUEST right after its TCP connection arrives and return its VERSION_RESPONSE,
 /// which the MD proxy later hands to the car as the answer to the car's own request.
@@ -1032,6 +1051,9 @@ pub async fn io_loop(
     // can pull a still frame from a channel's cached IDR for the margins preview.
     let persistent_media_channels: SharedMediaChannels = shared_media_channels;
 
+    // Phone refreshes in a row after a failed early version exchange or TLS handshake.
+    #[cfg(not(feature = "io-uring"))]
+    let mut early_phone_refreshes: u32 = 0;
     // continue 'session is only used by the early phone code, which io-uring builds leave out.
     #[cfg_attr(feature = "io-uring", allow(unused_labels))]
     'session: loop {
@@ -1341,6 +1363,18 @@ pub async fn io_loop(
                                     .args(&["disassociate", &mac.to_string()])
                                     .spawn();
                             }
+                            if early_failure_can_refresh(&config, early_phone_refreshes)
+                                && hu_accessory.lock().await.is_none()
+                            {
+                                early_phone_refreshes += 1;
+                                info!(
+                                    "{} 🔁 reconnecting only the phone after the failed version exchange (refresh {}/{})",
+                                    NAME, early_phone_refreshes, MAX_EARLY_PHONE_REFRESHES
+                                );
+                                phone_refresh.notify_one();
+                                continue;
+                            }
+                            early_phone_refreshes = 0;
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             let _ = need_restart.send(None);
                             continue;
@@ -1370,6 +1404,7 @@ pub async fn io_loop(
                     match crate::mitm::early_md_tls_handshake(stream, &config).await {
                         Ok(tls) => {
                             early_md_tls = Some(tls);
+                            early_phone_refreshes = 0;
                             if config.early_md_keepalive_secs > 0 {
                                 use tokio::io::AsyncWriteExt;
                                 match crate::mitm::early_md_auth_complete_frame() {
@@ -1403,6 +1438,18 @@ pub async fn io_loop(
                                     .args(&["disassociate", &mac.to_string()])
                                     .spawn();
                             }
+                            if early_failure_can_refresh(&config, early_phone_refreshes)
+                                && hu_accessory.lock().await.is_none()
+                            {
+                                early_phone_refreshes += 1;
+                                info!(
+                                    "{} 🔁 reconnecting only the phone after the failed TLS handshake (refresh {}/{})",
+                                    NAME, early_phone_refreshes, MAX_EARLY_PHONE_REFRESHES
+                                );
+                                phone_refresh.notify_one();
+                                continue;
+                            }
+                            early_phone_refreshes = 0;
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             let _ = need_restart.send(None);
                             continue;
@@ -2083,5 +2130,28 @@ fn set_phone_socket_priority(stream: &impl std::os::fd::AsRawFd) {
             NAME,
             std::io::Error::last_os_error()
         );
+    }
+}
+
+#[cfg(all(test, not(feature = "io-uring")))]
+mod early_phone_tests {
+    use super::*;
+
+    #[test]
+    fn early_failure_refreshes_only_with_the_refresh_option() {
+        let mut config = crate::config::AppConfig::default();
+        assert!(!early_failure_can_refresh(&config, 0));
+        config.early_md_refresh_secs = 15;
+        assert!(early_failure_can_refresh(&config, 0));
+        assert!(early_failure_can_refresh(
+            &config,
+            MAX_EARLY_PHONE_REFRESHES - 1
+        ));
+        assert!(!early_failure_can_refresh(
+            &config,
+            MAX_EARLY_PHONE_REFRESHES
+        ));
+        config.change_usb_order = true;
+        assert!(!early_failure_can_refresh(&config, 0));
     }
 }
