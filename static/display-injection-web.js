@@ -215,7 +215,10 @@
     const preview=$('di-geometry-preview');if(!preview)return;
     const data=active||DEFAULTS.cluster;
     const resolution=form().querySelector('[data-choice="codec_resolution"]').dataset.selected||data.codec_resolution;
-    const dims=resolution==='VIDEO_800x480'?[800,480]:resolution==='VIDEO_1920x1080'?[1920,1080]:[1280,720];
+    const dims=resolution==='VIDEO_800x480'?[800,480]:
+      resolution==='VIDEO_1920x1080'?[1920,1080]:
+      resolution==='VIDEO_720x1280'?[720,1280]:
+      resolution==='VIDEO_1080x1920'?[1080,1920]:[1280,720];
     const w=dims[0],h=dims[1];
     const inp=k=>parseInt(field(k).value,10)||0;
     const widthMargin=Math.min(inp('width_margin'),w/2),heightMargin=Math.min(inp('height_margin'),h/2);
