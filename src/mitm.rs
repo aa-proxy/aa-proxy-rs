@@ -4043,6 +4043,31 @@ pub async fn pkt_modify_hook(
                 }
             }
 
+            match sdr_ui::process_service_discovery_response(&mut msg, cfg).await {
+                Ok(summary) => {
+                    info!(
+                        "{} <blue>SDR UI:</> vehicle=<b>{}</> ({}) profile_enabled={} phone_profile_enabled={} patch_applied={} patch_count={}",
+                        get_name(proxy_type),
+                        summary.vehicle_id,
+                        summary.vehicle_name,
+                        summary.vehicle_profile_enabled,
+                        summary.phone_profile_enabled,
+                        summary.patch_applied,
+                        summary.patch_count,
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "{} <blue>SDR UI:</> failed to process overrides; forwarding original UI config: {:#}",
+                        get_name(proxy_type),
+                        e
+                    );
+                }
+            }
+
+            // Inject after SDR UI processing so configured margins are authoritative.
+            // SDR overrides only apply to HU-advertised services; injected profiles
+            // retain the margins from inject-displays.toml.
             let injected_displays = add_display_services(&mut msg, cfg);
             if !injected_displays.is_empty() {
                 let mut added_service_count = 0usize;
@@ -4075,28 +4100,6 @@ pub async fn pkt_modify_hook(
                     get_name(proxy_type),
                     ctx.injected_service_ids
                 );
-            }
-
-            match sdr_ui::process_service_discovery_response(&mut msg, cfg).await {
-                Ok(summary) => {
-                    info!(
-                        "{} <blue>SDR UI:</> vehicle=<b>{}</> ({}) profile_enabled={} phone_profile_enabled={} patch_applied={} patch_count={}",
-                        get_name(proxy_type),
-                        summary.vehicle_id,
-                        summary.vehicle_name,
-                        summary.vehicle_profile_enabled,
-                        summary.phone_profile_enabled,
-                        summary.patch_applied,
-                        summary.patch_count,
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        "{} <blue>SDR UI:</> failed to process overrides; forwarding original UI config: {:#}",
-                        get_name(proxy_type),
-                        e
-                    );
-                }
             }
 
             // add vendor channel as extra, do not touch existing HU channels

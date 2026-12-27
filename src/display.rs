@@ -1138,6 +1138,37 @@ mod keyframe_toggle_tests {
     }
 
     #[test]
+    fn injected_video_margins_are_consistent() {
+        let profile = DisplayProfile {
+            inject_display_id: "cluster-1".to_string(),
+            display_type: DisplayType::DISPLAY_TYPE_CLUSTER,
+            display_id: 1,
+            codec_resolution: VideoCodecResolutionType::VIDEO_1920x1080,
+            frame_rate: VideoFrameRateType::VIDEO_FPS_60,
+            initial_content_keycode: None,
+            width_margin: 660,
+            height_margin: 700,
+            content_insets: None,
+            stable_content_insets: None,
+            density: 180,
+            viewing_distance: 100,
+            touch_width: 1280,
+            touch_height: 720,
+            input_touchscreen: false,
+            input_source: true,
+        };
+        let service = create_media_sink_service(10, profile);
+        let video = &service.media_sink_service.video_configs[0];
+        assert_eq!(video.width_margin(), 660);
+        assert_eq!(video.height_margin(), 700);
+        let margins = video.ui_config.as_ref().unwrap().margins.as_ref().unwrap();
+        assert_eq!(margins.left(), 330);
+        assert_eq!(margins.right(), 330);
+        assert_eq!(margins.top(), 350);
+        assert_eq!(margins.bottom(), 350);
+    }
+
+    #[test]
     fn decision_unknown_focus_toggles_to_projected() {
         assert_eq!(
             keyframe_toggle_decision(None, None, Instant::now()),
