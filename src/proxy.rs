@@ -648,6 +648,81 @@ async fn tcp_connect_to_aa_server(addr: &str) -> Result<NativeTcpStream> {
     Ok(stream)
 }
 
+/// Early version exchange (see AppConfig::early_version_exchange): send the phone our own
+/// VERSION_REQUEST right after its TCP connection arrives and return its VERSION_RESPONSE,
+/// which the MD proxy later hands to the car as the answer to the car's own request.
+#[cfg(not(feature = "io-uring"))]
+async fn early_version_exchange(
+    stream: &mut TokioTcpStream,
+    config: &crate::config::AppConfig,
+) -> Result<Packet> {
+    use crate::mitm::{FRAME_TYPE_MASK, HEADER_LENGTH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let version = crate::mitm::LAST_HU_VERSION.load(Ordering::Relaxed);
+    let mut request =
+        crate::mitm::build_raw_version_request((version >> 16) as u16, version as u16);
+    crate::mitm::maybe_override_raw_control_protocol_version(
+        ProxyType::MobileDevice,
+        "early version exchange",
+        &mut request,
+        config,
+    );
+    let mut frame = vec![
+        request.channel,
+        request.flags,
+        0,
+        request.payload.len() as u8,
+    ];
+    frame.extend_from_slice(&request.payload);
+    let started = Instant::now();
+    stream.write_all(&frame).await?;
+    info!(
+        "{} 🤝 early version exchange: sent the phone {}",
+        NAME,
+        crate::mitm::describe_raw_version_frame(&request)
+    );
+
+    let reply = timeout(Duration::from_secs(5), async {
+        let mut header = [0u8; HEADER_LENGTH];
+        stream.read_exact(&mut header).await?;
+        let (channel, flags) = (header[0], header[1]);
+        if flags & FRAME_TYPE_MASK != FRAME_TYPE_MASK {
+            return Err(io::Error::other(format!(
+                "phone sent a fragmented frame (flags {:#04x})",
+                flags
+            )));
+        }
+        let mut payload = vec![0u8; u16::from_be_bytes([header[2], header[3]]) as usize];
+        stream.read_exact(&mut payload).await?;
+        Ok::<Packet, io::Error>(Packet {
+            channel,
+            flags,
+            final_length: None,
+            payload,
+        })
+    })
+    .await
+    .map_err(|_| "no reply from the phone within 5 s")??;
+
+    match crate::mitm::raw_version_frame(&reply) {
+        Some(v) if !v.is_request => {
+            info!(
+                "{} 🤝 early version exchange: phone replied {} after {} ms",
+                NAME,
+                crate::mitm::describe_raw_version_frame(&reply),
+                started.elapsed().as_millis()
+            );
+            Ok(reply)
+        }
+        _ => Err(format!(
+            "unexpected reply from the phone: {}",
+            crate::mitm::describe_raw_version_frame(&reply)
+        )
+        .into()),
+    }
+}
+
 pub async fn io_loop(
     need_restart: BroadcastSender<Option<Action>>,
     tcp_start: Arc<Notify>,
@@ -861,6 +936,39 @@ pub async fn io_loop(
                 // notify main loop to restart
                 let _ = need_restart.send(None);
                 continue;
+            }
+        }
+
+        // Early version exchange (see AppConfig::early_version_exchange): ask the phone for
+        // its version now, before waiting on the car, and keep the reply for the MD proxy.
+        #[allow(unused_mut)]
+        let mut early_version_response: Option<Packet> = None;
+        #[cfg(not(feature = "io-uring"))]
+        {
+            if config.early_version_exchange && !aa_server_tcp_enabled {
+                if let Some(stream) = md_tcp.as_mut() {
+                    match early_version_exchange(stream, &config).await {
+                        Ok(reply) => early_version_response = Some(reply),
+                        Err(e) => {
+                            error!(
+                                "{} 🔴 early version exchange with the phone failed: {}",
+                                NAME, e
+                            );
+                            if let Some(cancel) = bridge_cancel.take() {
+                                cancel.cancel();
+                            }
+                            drop(md_tcp.take());
+                            if let Some(mac) = client_mac {
+                                let _ = Command::new("/usr/bin/hostapd_cli")
+                                    .args(&["disassociate", &mac.to_string()])
+                                    .spawn();
+                            }
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            let _ = need_restart.send(None);
+                            continue;
+                        }
+                    }
+                }
             }
         }
 
@@ -1138,6 +1246,7 @@ pub async fn io_loop(
             persistent_media_channels.clone(),
             media_tap_endpoints.clone(),
             ws_event_tx.clone(),
+            None,
         ));
         from_stream = spawn!(proxy(
             ProxyType::MobileDevice,
@@ -1159,6 +1268,7 @@ pub async fn io_loop(
             persistent_media_channels.clone(),
             media_tap_endpoints.clone(),
             ws_event_tx.clone(),
+            early_version_response.take(),
         ));
 
         // Thread for monitoring transfer

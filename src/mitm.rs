@@ -1537,6 +1537,73 @@ fn raw_control_version_name(message_id: u16) -> Option<&'static str> {
     }
 }
 
+/// A plaintext control-channel version frame (layout in maybe_override_raw_control_protocol_version).
+pub struct RawVersionFrame {
+    pub is_request: bool,
+    pub major: u16,
+    pub minor: u16,
+    pub status: Option<u16>,
+}
+
+pub fn raw_version_frame(pkt: &Packet) -> Option<RawVersionFrame> {
+    if pkt.channel != 0 || (pkt.flags & ENCRYPTED) != 0 || pkt.payload.len() < 6 {
+        return None;
+    }
+    let message_id = u16::from_be_bytes([pkt.payload[0], pkt.payload[1]]);
+    raw_control_version_name(message_id)?;
+    Some(RawVersionFrame {
+        is_request: message_id == MESSAGE_VERSION_REQUEST as u16,
+        major: u16::from_be_bytes([pkt.payload[2], pkt.payload[3]]),
+        minor: u16::from_be_bytes([pkt.payload[4], pkt.payload[5]]),
+        status: (pkt.payload.len() >= 8)
+            .then(|| u16::from_be_bytes([pkt.payload[6], pkt.payload[7]])),
+    })
+}
+
+/// One line for the logs: the version frame, or what arrived instead of one.
+pub fn describe_raw_version_frame(pkt: &Packet) -> String {
+    match raw_version_frame(pkt) {
+        Some(v) => format!(
+            "{} {}.{}{}",
+            if v.is_request {
+                "VERSION_REQUEST"
+            } else {
+                "VERSION_RESPONSE"
+            },
+            v.major,
+            v.minor,
+            v.status
+                .map(|s| format!(" status={}", s as i16))
+                .unwrap_or_default()
+        ),
+        None => format!(
+            "not a version frame: channel {} flags {:#04x} {} bytes {:02x?}",
+            pkt.channel,
+            pkt.flags,
+            pkt.payload.len(),
+            &pkt.payload[..pkt.payload.len().min(16)]
+        ),
+    }
+}
+
+/// Last VERSION_REQUEST version the car sent, as major << 16 | minor. The early version exchange
+/// asks the phone with it, so the phone sees the version the car will ask with. Until the car has
+/// asked once since boot it is 1.5, what the VW MIB3 head unit sends (seen in the AAWireless log).
+pub static LAST_HU_VERSION: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new((1 << 16) | 5);
+
+pub fn build_raw_version_request(major: u16, minor: u16) -> Packet {
+    let mut payload = (MESSAGE_VERSION_REQUEST as u16).to_be_bytes().to_vec();
+    payload.extend_from_slice(&major.to_be_bytes());
+    payload.extend_from_slice(&minor.to_be_bytes());
+    Packet {
+        channel: 0,
+        flags: FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
+        final_length: None,
+        payload,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct TcpProtocolVersionOverrideState {
     original: (u16, u16),
@@ -1590,7 +1657,7 @@ fn map_album_art_ev_metadata_text_enabled(cfg: &AppConfig) -> bool {
     )
 }
 
-fn maybe_override_raw_control_protocol_version(
+pub(crate) fn maybe_override_raw_control_protocol_version(
     proxy_type: ProxyType,
     direction: &str,
     pkt: &mut Packet,
@@ -4578,10 +4645,40 @@ pub async fn proxy<D: IoDeviceTrait>(
     shared_media_channels: SharedMediaChannels,
     media_tap_endpoints: SharedMediaTapEndpoints,
     ws_event_tx: BroadcastSender<ServerEvent>,
+    early_version_response: Option<Packet>,
 ) -> Result<()> {
     let cfg = config.read().await.clone();
     let passthrough = !cfg.mitm || cfg.runtime_mitm_failed;
     let hex_requested = cfg.hexdump_level;
+
+    // Early version exchange (MD side only): io_loop already asked the phone for its version
+    // when the phone's TCP connection arrived, so answer the car's VERSION_REQUEST from that
+    // reply at once instead of forwarding it to the phone, as AAWireless does.
+    let mut version_answered_early = false;
+    if let Some(reply) = early_version_response {
+        let started = std::time::Instant::now();
+        let request = rx.recv().await.ok_or("rx channel hung up")?;
+        match raw_version_frame(&request) {
+            Some(v) if v.is_request => {
+                info!(
+                    "{} 🤝 car's {} answered from the phone's early {} after {} ms",
+                    get_name(proxy_type),
+                    describe_raw_version_frame(&request),
+                    describe_raw_version_frame(&reply),
+                    started.elapsed().as_millis()
+                );
+                tx.send(reply).await?;
+                version_answered_early = true;
+            }
+            _ => {
+                return Err(format!(
+                    "early version exchange: expected the car's VERSION_REQUEST first, got {}",
+                    describe_raw_version_frame(&request)
+                )
+                .into());
+            }
+        }
+    }
 
     // in full_frames/passthrough mode we only directly pass packets from one endpoint to the other
     if passthrough {
@@ -4636,7 +4733,17 @@ pub async fn proxy<D: IoDeviceTrait>(
     // for both HU and MD
     if proxy_type == ProxyType::HeadUnit {
         // waiting for initial version frame (HU is starting transmission)
+        let started = std::time::Instant::now();
         let mut pkt = rxr.recv().await.ok_or("reader channel hung up")?;
+        info!(
+            "{} 🤝 first frame from the car after {} ms: {}",
+            get_name(proxy_type),
+            started.elapsed().as_millis(),
+            describe_raw_version_frame(&pkt)
+        );
+        if let Some(v) = raw_version_frame(&pkt).filter(|v| v.is_request) {
+            LAST_HU_VERSION.store(((v.major as u32) << 16) | v.minor as u32, Ordering::Relaxed);
+        }
         maybe_override_raw_control_protocol_version(proxy_type, "HU rxr -> MD tx", &mut pkt, &cfg);
         let _ = pkt_debug(
             proxy_type,
@@ -4651,6 +4758,12 @@ pub async fn proxy<D: IoDeviceTrait>(
         tx.send(pkt).await?;
         // waiting for MD reply
         let mut pkt = rx.recv().await.ok_or("rx channel hung up")?;
+        info!(
+            "{} 🤝 sending the car {} after {} ms",
+            get_name(proxy_type),
+            describe_raw_version_frame(&pkt),
+            started.elapsed().as_millis()
+        );
         maybe_override_raw_control_protocol_version(proxy_type, "MD rx -> HU tx", &mut pkt, &cfg);
         // sending reply back to the HU
         let _ = pkt_debug(
@@ -4728,46 +4841,60 @@ pub async fn proxy<D: IoDeviceTrait>(
             }
         }
     } else if proxy_type == ProxyType::MobileDevice {
-        // expecting version request from the HU here...
-        let mut pkt = rx.recv().await.ok_or("rx channel hung up")?;
-        maybe_override_raw_control_protocol_version(
-            proxy_type,
-            "HU rx -> MD endpoint",
-            &mut pkt,
-            &cfg,
-        );
-        // sending to the MD
-        let _ = pkt_debug(
-            proxy_type,
-            HexdumpLevel::RawOutput,
-            hex_requested,
-            &pkt,
-            &cfg,
-            None,
-        )
-        .await;
-        pkt.transmit(&mut device)
-            .await
-            .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
-        // waiting for MD reply
-        let mut pkt = rxr.recv().await.ok_or("reader channel hung up")?;
-        maybe_override_raw_control_protocol_version(
-            proxy_type,
-            "MD endpoint -> HU tx",
-            &mut pkt,
-            &cfg,
-        );
-        let _ = pkt_debug(
-            proxy_type,
-            HexdumpLevel::DecryptedInput, // the packet is not encrypted
-            hex_requested,
-            &pkt,
-            &cfg,
-            None,
-        )
-        .await;
-        // sending reply back to the HU
-        tx.send(pkt).await?;
+        if !version_answered_early {
+            // expecting version request from the HU here...
+            let mut pkt = rx.recv().await.ok_or("rx channel hung up")?;
+            maybe_override_raw_control_protocol_version(
+                proxy_type,
+                "HU rx -> MD endpoint",
+                &mut pkt,
+                &cfg,
+            );
+            // sending to the MD
+            let _ = pkt_debug(
+                proxy_type,
+                HexdumpLevel::RawOutput,
+                hex_requested,
+                &pkt,
+                &cfg,
+                None,
+            )
+            .await;
+            pkt.transmit(&mut device)
+                .await
+                .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
+            info!(
+                "{} 🤝 forwarded the car's {} to the phone, waiting for its reply",
+                get_name(proxy_type),
+                describe_raw_version_frame(&pkt)
+            );
+            let started = std::time::Instant::now();
+            // waiting for MD reply
+            let mut pkt = rxr.recv().await.ok_or("reader channel hung up")?;
+            info!(
+                "{} 🤝 phone replied after {} ms: {}",
+                get_name(proxy_type),
+                started.elapsed().as_millis(),
+                describe_raw_version_frame(&pkt)
+            );
+            maybe_override_raw_control_protocol_version(
+                proxy_type,
+                "MD endpoint -> HU tx",
+                &mut pkt,
+                &cfg,
+            );
+            let _ = pkt_debug(
+                proxy_type,
+                HexdumpLevel::DecryptedInput, // the packet is not encrypted
+                hex_requested,
+                &pkt,
+                &cfg,
+                None,
+            )
+            .await;
+            // sending reply back to the HU
+            tx.send(pkt).await?;
+        }
 
         // doing SSL handshake
         let mut step: u32 = 0;
