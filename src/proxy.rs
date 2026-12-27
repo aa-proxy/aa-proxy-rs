@@ -1464,8 +1464,10 @@ pub async fn io_loop(
             // side and ask the main loop for a new Bluetooth handshake; the USB side stays up.
             #[cfg(not(feature = "io-uring"))]
             {
-                let refresh_secs = config.early_md_refresh_secs;
-                if refresh_secs > 0
+                let refresh_interval =
+                    crate::config::early_md_refresh_interval(config.early_md_refresh_secs)
+                        .unwrap_or_default();
+                if !refresh_interval.is_zero()
                     && !accessory_waited
                     && early_md_tls.is_some()
                     && !config.bt_wireless_proxy
@@ -1479,21 +1481,20 @@ pub async fn io_loop(
                     let mut deadline =
                         phone_ready_at + crate::usb_functionfs::accessory_ready_timeout();
                     let mut watch_socket = true;
-                    let keepalive_secs = config.early_md_keepalive_secs;
-                    let keepalive_on = keepalive_secs > 0;
+                    let keepalive_interval =
+                        crate::config::early_md_keepalive_interval(config.early_md_keepalive_secs);
+                    let keepalive_on = keepalive_interval.is_some();
+                    let keepalive_interval = keepalive_interval.unwrap_or(Duration::from_secs(1));
                     let mut keepalive = PhoneKeepalive::new();
-                    let mut ping_tick =
-                        tokio::time::interval(Duration::from_secs(keepalive_secs.max(1)));
+                    let mut ping_tick = tokio::time::interval(keepalive_interval);
                     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
-                        let refresh_at = phone_ready_at + Duration::from_secs(refresh_secs);
+                        let refresh_at = phone_ready_at + refresh_interval;
                         let can_refresh = refreshes < MAX_PHONE_REFRESHES;
                         let reason: &str = tokio::select! {
                             _ = usb_accessory_ready.notified() => break,
                             _ = ping_tick.tick(), if keepalive_on && can_refresh => {
-                                if keepalive.last_answer.elapsed()
-                                    > Duration::from_secs(5 * keepalive_secs.max(1))
-                                {
+                                if keepalive.last_answer.elapsed() > 5 * keepalive_interval {
                                     "stopped answering keepalive pings"
                                 } else {
                                     let (Some(stream), Some(tls)) =

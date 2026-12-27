@@ -856,7 +856,7 @@ pub struct AppConfig {
     /// With early_md_tls: when the car still hasn't started the USB accessory this many seconds
     /// after the phone's TLS handshake (or the phone closes its socket first), drop the phone
     /// side and run a fresh Bluetooth handshake, so the car finds a phone that is still
-    /// listening. The USB side is left alone. 0 = off. Default: 0.
+    /// listening. The USB side is left alone. 0 = off, otherwise clamped to 5-600. Default: 0.
     #[serde(default)]
     pub early_md_refresh_secs: u64,
     /// With early_version_exchange: accept the phone's TCP connection but hold off the version
@@ -872,7 +872,7 @@ pub struct AppConfig {
     /// seconds, and its own pings are answered. Its SERVICE_DISCOVERY_REQUEST is held for the
     /// car, and the car's AUTH_COMPLETE is dropped, so the car sees the usual order. The phone
     /// is reconnected only when it stops answering for 5 intervals or closes the socket.
-    /// 0 = off. Default: 0.
+    /// 0 = off, otherwise clamped to 1-30. Default: 0.
     #[serde(default)]
     pub early_md_keepalive_secs: u64,
     pub stop_on_disconnect: bool,
@@ -1991,9 +1991,40 @@ impl AppConfig {
     }
 }
 
+/// The phone refresh interval from `early_md_refresh_secs`, clamped to 5-600 s, or `None` when
+/// it is 0 (off). A shorter interval would reconnect the phone before its handshake settles.
+pub fn early_md_refresh_interval(secs: u64) -> Option<std::time::Duration> {
+    (secs > 0).then(|| std::time::Duration::from_secs(secs.clamp(5, 600)))
+}
+
+/// The keepalive ping interval from `early_md_keepalive_secs`, clamped to 1-30 s, or `None` when
+/// it is 0 (off). The phone is reconnected after 5 intervals without an answer, so a longer
+/// interval would leave a dead phone connected for minutes.
+pub fn early_md_keepalive_interval(secs: u64) -> Option<std::time::Duration> {
+    (secs > 0).then(|| std::time::Duration::from_secs(secs.clamp(1, 30)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_md_intervals_are_clamped() {
+        use std::time::Duration;
+        assert_eq!(early_md_refresh_interval(0), None);
+        assert_eq!(early_md_refresh_interval(1), Some(Duration::from_secs(5)));
+        assert_eq!(early_md_refresh_interval(15), Some(Duration::from_secs(15)));
+        assert_eq!(
+            early_md_refresh_interval(100_000),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(early_md_keepalive_interval(0), None);
+        assert_eq!(early_md_keepalive_interval(2), Some(Duration::from_secs(2)));
+        assert_eq!(
+            early_md_keepalive_interval(3600),
+            Some(Duration::from_secs(30))
+        );
+    }
 
     #[test]
     fn wpa_passphrase_validation() {
