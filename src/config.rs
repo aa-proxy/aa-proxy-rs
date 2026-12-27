@@ -853,6 +853,19 @@ pub struct AppConfig {
     /// accessory. Avoids a phone that stops answering after a long wait. Default: false.
     #[serde(default)]
     pub early_md_tls: bool,
+    /// With early_md_tls: when the car still hasn't started the USB accessory this many seconds
+    /// after the phone's TLS handshake (or the phone closes its socket first), drop the phone
+    /// side and run a fresh Bluetooth handshake, so the car finds a phone that is still
+    /// listening. The USB side is left alone. 0 = off. Default: 0.
+    #[serde(default)]
+    pub early_md_refresh_secs: u64,
+    /// With early_version_exchange: accept the phone's TCP connection but hold off the version
+    /// exchange and TLS until the car asks to start Android Auto (AOA start request). The phone
+    /// waits far longer on an idle connection than after each handshake step (~10 s). Use with
+    /// early_md_refresh_secs > 0 so a phone that drops the idle connection is reconnected.
+    /// Default: false.
+    #[serde(default)]
+    pub early_md_wait_for_car: bool,
     pub stop_on_disconnect: bool,
     pub waze_lht_workaround: bool,
     /// Synthesize a roundabout exit angle and substitute ROUNDABOUT_ENTER_AND_EXIT_CW/CCW
@@ -1348,6 +1361,8 @@ impl Default for AppConfig {
             change_usb_order: false,
             early_version_exchange: false,
             early_md_tls: false,
+            early_md_refresh_secs: 0,
+            early_md_wait_for_car: false,
             stop_on_disconnect: false,
             waze_lht_workaround: false,
             roundabout_angle_synthesis_enabled: false,
@@ -1831,6 +1846,8 @@ impl AppConfig {
         doc["change_usb_order"] = value(self.change_usb_order);
         doc["early_version_exchange"] = value(self.early_version_exchange);
         doc["early_md_tls"] = value(self.early_md_tls);
+        doc["early_md_refresh_secs"] = value(self.early_md_refresh_secs as i64);
+        doc["early_md_wait_for_car"] = value(self.early_md_wait_for_car);
         doc["stop_on_disconnect"] = value(self.stop_on_disconnect);
         doc["waze_lht_workaround"] = value(self.waze_lht_workaround);
         doc["roundabout_angle_synthesis_enabled"] = value(self.roundabout_angle_synthesis_enabled);

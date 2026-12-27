@@ -117,6 +117,14 @@ pub fn accessory_ready_timeout() -> Duration {
     Duration::from_secs(DEFAULT_ACCESSORY_READY_TIMEOUT_SECS + extra)
 }
 
+/// Signalled when the car asks to start the Android Auto accessory (AOA start request), or
+/// when the gadget goes to accessory mode without one. io_loop waits for it before talking
+/// to the phone (AppConfig::early_md_wait_for_car); main.rs drains it at each new attempt.
+pub fn car_aoa_requested() -> &'static tokio::sync::Notify {
+    static CAR_AOA_REQUESTED: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    CAR_AOA_REQUESTED.get_or_init(tokio::sync::Notify::new)
+}
+
 /// Whether longer than default gadget waits are configured.
 pub fn long_accessory_waits() -> bool {
     accessory_ready_timeout() > Duration::from_secs(DEFAULT_ACCESSORY_READY_TIMEOUT_SECS)
@@ -494,6 +502,7 @@ impl FfsGadget {
                     "{} 🔌 USB Manager: proceeding straight to the accessory gadget anyway",
                     NAME
                 );
+                car_aoa_requested().notify_one();
                 tokio::time::sleep(RETRY_SETTLE_DELAY).await;
             } else {
                 info!("{} 🔌 USB Manager: switching to accessory gadget", NAME);
@@ -966,6 +975,7 @@ fn handle_ep0_event(event: Event) -> bool {
                     AOA_START => {
                         let _ = req.recv_all();
                         info!("{} 🔌 received AOA start request", NAME);
+                        car_aoa_requested().notify_one();
                         return true;
                     }
                     AOA_SET_AUDIO_MODE => {

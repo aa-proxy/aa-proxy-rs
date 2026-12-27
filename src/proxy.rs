@@ -723,6 +723,20 @@ async fn early_version_exchange(
     }
 }
 
+/// Resolves when the phone's socket is closed (true) or has data waiting (false).
+#[cfg(not(feature = "io-uring"))]
+async fn phone_socket_closed(stream: Option<&TokioTcpStream>) -> bool {
+    let Some(stream) = stream else {
+        return true;
+    };
+    let mut byte = [0u8; 1];
+    match stream.peek(&mut byte).await {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
 pub async fn io_loop(
     need_restart: BroadcastSender<Option<Action>>,
     tcp_start: Arc<Notify>,
@@ -740,11 +754,14 @@ pub async fn io_loop(
     companion_ip: SharedCompanionIp,
     usb_connected: Arc<AtomicBool>,
     usb_accessory_ready: Arc<Notify>,
+    phone_refresh: Arc<Notify>,
     hu_accessory: SharedAccessorySession,
     script_registry: Option<Arc<ScriptRegistry>>,
     ws_event_tx: BroadcastSender<ServerEvent>,
     shared_media_channels: SharedMediaChannels,
 ) -> Result<()> {
+    #[cfg(feature = "io-uring")]
+    let _ = &phone_refresh;
     let shared_config = config.clone();
     #[allow(unused_variables)]
     let (client_handler, ev_tx) = spawn_ev_client_task().await;
@@ -788,7 +805,7 @@ pub async fn io_loop(
     // can pull a still frame from a channel's cached IDR for the margins preview.
     let persistent_media_channels: SharedMediaChannels = shared_media_channels;
 
-    loop {
+    'session: loop {
         // reload new config
         let config = config.read().await.clone();
 
@@ -939,6 +956,138 @@ pub async fn io_loop(
             }
         }
 
+        // Wait for the car before talking to the phone (see AppConfig::early_md_wait_for_car).
+        // The phone waits a long time on an idle connection, but only ~10 s after each
+        // handshake step, so start the version exchange and TLS when the car asks for
+        // Android Auto. A phone that drops the idle connection meanwhile is reconnected.
+        #[allow(unused_mut)]
+        let mut accessory_already_ready = false;
+        #[cfg(not(feature = "io-uring"))]
+        {
+            if config.early_md_wait_for_car
+                && config.early_version_exchange
+                && !aa_server_tcp_enabled
+                && !config.bt_wireless_proxy
+                && config.wired.is_none()
+                && !config.change_usb_order
+                && md_tcp.is_some()
+            {
+                const MAX_IDLE_REFRESHES: u32 = 8;
+                let mut refreshes: u32 = 0;
+                let mut phone_since = Instant::now();
+                let mut deadline = phone_since + crate::usb_functionfs::accessory_ready_timeout();
+                let mut watch_socket = true;
+                info!(
+                    "{} ⏳ phone connected; holding the version exchange until the car asks for Android Auto",
+                    NAME
+                );
+                loop {
+                    tokio::select! {
+                        _ = crate::usb_functionfs::car_aoa_requested().notified() => {
+                            info!(
+                                "{} 🚗 car asked for Android Auto {:.1}s after the phone connected: starting the phone exchange",
+                                NAME,
+                                phone_since.elapsed().as_secs_f32()
+                            );
+                            break;
+                        }
+                        _ = usb_accessory_ready.notified() => {
+                            info!(
+                                "{} 🚗 USB accessory ready {:.1}s after the phone connected: starting the phone exchange",
+                                NAME,
+                                phone_since.elapsed().as_secs_f32()
+                            );
+                            accessory_already_ready = true;
+                            break;
+                        }
+                        _ = tokio::time::sleep_until(deadline.into()) => {
+                            warn!(
+                                "{} ⏳ the car hasn't asked for Android Auto; starting the phone exchange anyway",
+                                NAME
+                            );
+                            break;
+                        }
+                        closed = phone_socket_closed(md_tcp.as_ref()), if watch_socket => {
+                            if !closed {
+                                // the phone sent data unasked: stop peeking, keep waiting
+                                watch_socket = false;
+                                continue;
+                            }
+                            let idle_for = phone_since.elapsed().as_secs_f32();
+                            if let Some(cancel) = bridge_cancel.take() {
+                                cancel.cancel();
+                            }
+                            drop(md_tcp.take());
+                            if let Some(mac) = client_mac.take() {
+                                let _ = Command::new("/usr/bin/hostapd_cli")
+                                    .args(&["disassociate", &mac.to_string()])
+                                    .spawn();
+                            }
+                            if config.early_md_refresh_secs == 0 || refreshes >= MAX_IDLE_REFRESHES {
+                                error!(
+                                    "{} 🔴 phone dropped its idle connection after {:.1}s waiting for the car (refreshes used: {})",
+                                    NAME, idle_for, refreshes
+                                );
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                let _ = need_restart.send(None);
+                                continue 'session;
+                            }
+                            refreshes += 1;
+                            info!(
+                                "{} 🔁 phone dropped its idle connection after {:.1}s waiting for the car: reconnecting only the phone (refresh {}/{})",
+                                NAME, idle_for, refreshes, MAX_IDLE_REFRESHES
+                            );
+                            phone_refresh.notify_one();
+                            let wait = Duration::from_secs(150);
+                            let accepted = timeout(wait, async {
+                                tcp_start.notified().await;
+                                info!(
+                                    "{} 🛰️ MD TCP server: listening for the refreshed phone connection...",
+                                    NAME
+                                );
+                                tcp_wait_for_connection(
+                                    listener_ref!(md_listener),
+                                    true,
+                                    media_tap_endpoints.clone(),
+                                    companion_ip.clone(),
+                                )
+                                .await
+                            })
+                            .await;
+                            let (stream, ip, cancel) = match accepted {
+                                Ok(Ok(v)) => v,
+                                Ok(Err(e)) => {
+                                    error!("{} 🔴 refreshed phone never connected: {}", NAME, e);
+                                    let _ = need_restart.send(None);
+                                    continue 'session;
+                                }
+                                Err(_) => {
+                                    error!(
+                                        "{} 🔴 refreshed phone never connected within {:?}",
+                                        NAME, wait
+                                    );
+                                    let _ = need_restart.send(None);
+                                    continue 'session;
+                                }
+                            };
+                            md_tcp = Some(stream);
+                            client_mac = mac_from_ipv4(ip).await.unwrap_or(None);
+                            bridge_cancel = Some(cancel);
+                            let seq = tcp_phone_connection_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                            info!(
+                                "{} 🔁 phone back on an idle connection (seq={}); still waiting for the car",
+                                NAME, seq
+                            );
+                            tcp_phone_connected.notify_one();
+                            phone_since = Instant::now();
+                            deadline = phone_since + crate::usb_functionfs::accessory_ready_timeout();
+                            watch_socket = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // Early version exchange (see AppConfig::early_version_exchange): ask the phone for
         // its version now, before waiting on the car, and keep the reply for the MD proxy.
         #[allow(unused_mut)]
@@ -1050,12 +1199,168 @@ pub async fn io_loop(
             // Wait for the "switched" signal first, bounded so a failed/skipped
             // gadget switch elsewhere can't hang this loop forever (8 s by default, below the
             // transfer-stall timeout; longer with longer configured USB waits).
-            if timeout(
-                crate::usb_functionfs::accessory_ready_timeout(),
-                usb_accessory_ready.notified(),
-            )
-            .await
-            .is_err()
+            #[allow(unused_mut)]
+            let mut accessory_waited = accessory_already_ready;
+            // Phone refresh (see AppConfig::early_md_refresh_secs): while the car is slow to
+            // start the accessory, keep the phone side fresh. When the phone has been idle
+            // after its TLS handshake for too long, or closes its socket, drop only the phone
+            // side and ask the main loop for a new Bluetooth handshake; the USB side stays up.
+            #[cfg(not(feature = "io-uring"))]
+            {
+                let refresh_secs = config.early_md_refresh_secs;
+                if refresh_secs > 0
+                    && !accessory_waited
+                    && early_md_tls.is_some()
+                    && !config.bt_wireless_proxy
+                    && config.wired.is_none()
+                    && !config.change_usb_order
+                {
+                    accessory_waited = true;
+                    const MAX_PHONE_REFRESHES: u32 = 8;
+                    let mut refreshes: u32 = 0;
+                    let mut phone_ready_at = Instant::now();
+                    let mut deadline =
+                        phone_ready_at + crate::usb_functionfs::accessory_ready_timeout();
+                    let mut watch_socket = true;
+                    loop {
+                        let refresh_at = phone_ready_at + Duration::from_secs(refresh_secs);
+                        let can_refresh = refreshes < MAX_PHONE_REFRESHES;
+                        let reason: &str = tokio::select! {
+                            _ = usb_accessory_ready.notified() => break,
+                            _ = tokio::time::sleep_until(deadline.into()) => {
+                                warn!(
+                                    "{} ⏳ Timed out waiting for USB gadget accessory-switch signal; checking anyway",
+                                    NAME
+                                );
+                                break;
+                            }
+                            _ = tokio::time::sleep_until(refresh_at.into()), if can_refresh => "idle too long",
+                            closed = phone_socket_closed(md_tcp.as_ref()), if watch_socket && can_refresh => {
+                                if closed {
+                                    "closed its connection"
+                                } else {
+                                    // the phone sent data: stop peeking, rely on the timer
+                                    watch_socket = false;
+                                    continue;
+                                }
+                            }
+                        };
+                        refreshes += 1;
+                        info!(
+                            "{} 🔁 phone {} {:.1}s after its TLS handshake and the car hasn't started Android Auto: reconnecting only the phone (refresh {}/{})",
+                            NAME,
+                            reason,
+                            phone_ready_at.elapsed().as_secs_f32(),
+                            refreshes,
+                            MAX_PHONE_REFRESHES
+                        );
+                        if let Some(cancel) = bridge_cancel.take() {
+                            cancel.cancel();
+                        }
+                        drop(early_md_tls.take());
+                        drop(early_version_response.take());
+                        drop(md_tcp.take());
+                        if let Some(mac) = client_mac.take() {
+                            let _ = Command::new("/usr/bin/hostapd_cli")
+                                .args(&["disassociate", &mac.to_string()])
+                                .spawn();
+                        }
+                        phone_refresh.notify_one();
+
+                        let wait = Duration::from_secs(150);
+                        let accepted = timeout(wait, async {
+                            tcp_start.notified().await;
+                            info!(
+                                "{} 🛰️ MD TCP server: listening for the refreshed phone connection...",
+                                NAME
+                            );
+                            tcp_wait_for_connection(
+                                listener_ref!(md_listener),
+                                true,
+                                media_tap_endpoints.clone(),
+                                companion_ip.clone(),
+                            )
+                            .await
+                        })
+                        .await;
+                        let (mut stream, ip, cancel) = match accepted {
+                            Ok(Ok(v)) => v,
+                            Ok(Err(e)) => {
+                                error!("{} 🔴 refreshed phone never connected: {}", NAME, e);
+                                let _ = need_restart.send(None);
+                                continue 'session;
+                            }
+                            Err(_) => {
+                                error!(
+                                    "{} 🔴 refreshed phone never connected within {:?}",
+                                    NAME, wait
+                                );
+                                let _ = need_restart.send(None);
+                                continue 'session;
+                            }
+                        };
+                        client_mac = mac_from_ipv4(ip).await.unwrap_or(None);
+                        bridge_cancel = Some(cancel);
+                        let seq = tcp_phone_connection_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        info!(
+                            "{} 🔁 refreshed phone TCP accepted; commit barrier seq={}",
+                            NAME, seq
+                        );
+                        tcp_phone_connected.notify_one();
+
+                        let step: Result<(
+                            Packet,
+                            (crate::ssl::AaConnection, crate::ssl::SslMemBuf),
+                        )> = async {
+                            let reply = early_version_exchange(&mut stream, &config).await?;
+                            let tls =
+                                crate::mitm::early_md_tls_handshake(&mut stream, &config).await?;
+                            Ok((reply, tls))
+                        }
+                        .await;
+                        match step {
+                            Ok((reply, tls)) => {
+                                early_version_response = Some(reply);
+                                early_md_tls = Some(tls);
+                                md_tcp = Some(stream);
+                            }
+                            Err(e) => {
+                                error!(
+                                    "{} 🔴 refreshed phone failed the version/TLS exchange: {}",
+                                    NAME, e
+                                );
+                                if let Some(cancel) = bridge_cancel.take() {
+                                    cancel.cancel();
+                                }
+                                drop(stream);
+                                if let Some(mac) = client_mac {
+                                    let _ = Command::new("/usr/bin/hostapd_cli")
+                                        .args(&["disassociate", &mac.to_string()])
+                                        .spawn();
+                                }
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                let _ = need_restart.send(None);
+                                continue 'session;
+                            }
+                        }
+                        info!(
+                            "{} 🔁 phone refreshed and ready again; still waiting for the car",
+                            NAME
+                        );
+                        phone_ready_at = Instant::now();
+                        deadline =
+                            phone_ready_at + crate::usb_functionfs::accessory_ready_timeout();
+                        watch_socket = true;
+                    }
+                }
+            }
+            if !accessory_waited
+                && timeout(
+                    crate::usb_functionfs::accessory_ready_timeout(),
+                    usb_accessory_ready.notified(),
+                )
+                .await
+                .is_err()
             {
                 warn!(
                     "{} ⏳ Timed out waiting for USB gadget accessory-switch signal; checking anyway",

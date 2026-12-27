@@ -430,6 +430,16 @@
           "description": "With early version exchange and MITM on: also finish the TLS handshake with the phone right after it connects, instead of when the car starts Android Auto. For cars that start late, where the phone stops answering. Default: false.",
           "advanced": true
         },
+        "early_md_wait_for_car": {
+          "typ": "boolean",
+          "description": "With early version exchange: accept the phone's connection but only start the version exchange and TLS when the car asks for Android Auto. The phone waits much longer on an idle connection. Use with early_md_refresh_secs above 0. Default: false.",
+          "advanced": true
+        },
+        "early_md_refresh_secs": {
+          "typ": "integer",
+          "description": "With early phone TLS: if the car hasn't started Android Auto this many seconds after the phone is ready, or the phone drops the connection, reconnect only the phone (new Bluetooth handshake) and keep the USB side up. 0 = off. Default: 0.",
+          "advanced": true
+        },
         "startup_delay": {
           "typ": "integer",
           "description": "Delay the launch of `aa-proxy-rs` by a specified number of seconds (range: 0–254). Default: 0. Intended for specific scenarios (e.g. non-standard head units).",

@@ -759,6 +759,7 @@ async fn tokio_main(
     profile_connected: Arc<AtomicBool>,
     usb_connected: Arc<AtomicBool>,
     usb_accessory_ready: Arc<Notify>,
+    phone_refresh: Arc<Notify>,
     hu_accessory: SharedAccessorySession,
     ws_event_tx: broadcast::Sender<ServerEvent>,
     script_registry: Option<Arc<ScriptRegistry>>,
@@ -1159,6 +1160,13 @@ async fn tokio_main(
         // the next phone connection would be relayed to dead endpoints.
         *hu_accessory.lock().await = None;
         let _ = tokio::time::timeout(Duration::ZERO, usb_accessory_ready.notified()).await;
+        // same for a phone-refresh request io_loop sent to an earlier iteration
+        let _ = tokio::time::timeout(Duration::ZERO, phone_refresh.notified()).await;
+        let _ = tokio::time::timeout(
+            Duration::ZERO,
+            aa_proxy_rs::usb_functionfs::car_aoa_requested().notified(),
+        )
+        .await;
 
         let wired_usb_present = cfg.wired.is_some() && usb_stream::is_present(&cfg.wired);
         if let Some(ref mut bluetooth) = bluetooth {
@@ -1352,7 +1360,16 @@ async fn tokio_main(
                         }
                         Some(Err(e)) => {
                             error!("{} bluetooth AA handshake error: {}", NAME, e);
-                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            // With the early phone options (AppConfig::early_version_exchange)
+                            // the phone has just dropped a session it held for minutes and needs
+                            // a few seconds; retrying every 200 ms made it stop answering for the
+                            // rest of the drive (VW ID. Buzz, Galaxy S23 Ultra).
+                            let pause = if cfg.early_version_exchange {
+                                std::time::Duration::from_secs(3)
+                            } else {
+                                std::time::Duration::from_millis(200)
+                            };
+                            tokio::time::sleep(pause).await;
                             continue;
                         }
                         None => {
@@ -1379,13 +1396,82 @@ async fn tokio_main(
             leds.set_status(LedStatus::Connecting).await;
         }
         if !cfg.change_usb_order {
-            if !enable_usb_if_present(
+            // While the car is slow to start the accessory, io_loop may ask for the phone side
+            // to be refreshed (AppConfig::early_md_refresh_secs): run a new Bluetooth
+            // handshake then, without touching the USB wait.
+            let refresh_capable = cfg.early_md_refresh_secs > 0
+                && !cfg.bt_wireless_proxy
+                && wifi_config.is_some()
+                && bluetooth.is_some();
+            let usb_fut = enable_usb_if_present(
                 &mut usb,
                 &hu_accessory,
                 cfg.usb_gadget_require_accessory_start,
-            )
-            .await
-            {
+            );
+            tokio::pin!(usb_fut);
+            let usb_ok = loop {
+                tokio::select! {
+                    ok = &mut usb_fut => break ok,
+                    _ = phone_refresh.notified(), if refresh_capable => {
+                        let (Some(bt), Some(wifi_conf)) = (bluetooth.as_mut(), wifi_config.as_ref()) else {
+                            continue;
+                        };
+                        info!(
+                            "{} 🔁 phone refresh requested while waiting for the car: new Bluetooth handshake, USB side kept",
+                            NAME
+                        );
+                        // The phone refuses a new session for a few seconds after the last one
+                        // dropped ("connection abort" at stage #1), so pause first and retry.
+                        // Keep polling the USB future throughout: it answers the car's requests.
+                        let mut usb_done = None;
+                        for attempt in 1..=3u32 {
+                            let pause_until = tokio::time::Instant::now()
+                                + Duration::from_secs(if attempt == 1 { 4 } else { 6 });
+                            loop {
+                                tokio::select! {
+                                    _ = tokio::time::sleep_until(pause_until) => break,
+                                    ok = &mut usb_fut, if usb_done.is_none() => usb_done = Some(ok),
+                                }
+                            }
+                            let handshake = bt.aa_handshake(
+                                cfg.connect.clone(),
+                                wifi_conf.clone(),
+                                tcp_start.clone(),
+                                Duration::from_secs(cfg.bt_timeout_secs.into()),
+                                false,
+                                cfg.quick_reconnect,
+                                cfg.bt_poweroff,
+                                cfg.bt_sco,
+                                cfg.bt_sco_keep_bluetooth_alive,
+                                restart_tx.subscribe(),
+                                restart_tx.clone(),
+                                profile_connected.clone(),
+                                config.clone(),
+                            );
+                            tokio::pin!(handshake);
+                            let result = loop {
+                                tokio::select! {
+                                    r = &mut handshake => break Some(r),
+                                    ok = &mut usb_fut, if usb_done.is_none() => usb_done = Some(ok),
+                                    _ = tokio::time::sleep(Duration::from_secs(90)) => break None,
+                                }
+                            };
+                            match result {
+                                Some(Ok(())) => {
+                                    info!("{} 🔁 phone refresh: Bluetooth handshake done (try {}/3)", NAME, attempt);
+                                    break;
+                                }
+                                Some(Err(e)) => warn!("{} 🔁 phone refresh: Bluetooth handshake failed (try {}/3): {}", NAME, attempt, e),
+                                None => warn!("{} 🔁 phone refresh: Bluetooth handshake timed out (try {}/3)", NAME, attempt),
+                            }
+                        }
+                        if let Some(ok) = usb_done {
+                            break ok;
+                        }
+                    }
+                }
+            };
+            if !usb_ok {
                 if aa_proxy_rs::usb_functionfs::long_accessory_waits() {
                     // io_loop may wait minutes for usb_accessory_ready: wake it, it finds no
                     // session, drops the phone connection and sends the one restart for this
@@ -1788,6 +1874,8 @@ fn main() -> Result<()> {
     let usb_connected_cloned = usb_connected.clone();
     let usb_accessory_ready = Arc::new(Notify::new());
     let usb_accessory_ready_cloned = usb_accessory_ready.clone();
+    let phone_refresh = Arc::new(Notify::new());
+    let phone_refresh_cloned = phone_refresh.clone();
     let hu_accessory: SharedAccessorySession = Arc::new(Mutex::new(None));
     let hu_accessory_cloned = hu_accessory.clone();
     let (ws_event_tx, _ws_event_rx) = broadcast::channel(256);
@@ -1908,6 +1996,7 @@ fn main() -> Result<()> {
             profile_connected_cloned,
             usb_connected_cloned,
             usb_accessory_ready_cloned,
+            phone_refresh_cloned,
             hu_accessory_cloned,
             ws_event_tx_cloned,
             script_registry_cloned,
@@ -1940,6 +2029,7 @@ fn main() -> Result<()> {
                 companion_ip,
                 usb_connected,
                 usb_accessory_ready,
+                phone_refresh,
                 hu_accessory,
                 script_registry.clone(),
                 ws_event_tx.clone(),
