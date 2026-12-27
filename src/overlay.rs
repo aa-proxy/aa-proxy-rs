@@ -9,8 +9,8 @@
 
 use crate::config::DEFAULT_OVERLAY_TEXT_PATH;
 use crate::mitm::protos::{
-    DisplayType, MediaCodecType, MediaMessageId, ServiceDiscoveryResponse, VideoFocusMode,
-    VideoFocusNotification, VideoFrameRateType,
+    DisplayType, MediaCodecType, MediaMessageId, ServiceDiscoveryResponse, VideoConfiguration,
+    VideoFocusMode, VideoFocusNotification, VideoFrameRateType,
 };
 use crate::packet_fragment::{
     fragment_plain_payload, openauto_continuation_fragment_payload_bytes,
@@ -1665,13 +1665,13 @@ fn output_display_matches(
     }
 }
 
-/// Finds the video channel of the display `selector`. An injected display is preferred to one of
-/// the car.
-fn output_channel(
-    sdr: &ServiceDiscoveryResponse,
+/// Finds the video channel of the display `selector` and its configuration. An injected display is
+/// preferred to one of the car.
+fn output_channel<'a>(
+    sdr: &'a ServiceDiscoveryResponse,
     selector: &str,
     injected_display_ids: &HashMap<u8, String>,
-) -> Option<u8> {
+) -> Option<(u8, Option<&'a VideoConfiguration>)> {
     sdr.services
         .iter()
         .filter_map(|svc| {
@@ -1681,10 +1681,10 @@ fn output_channel(
                 || !sink.video_configs.is_empty();
             let injected_id = injected_display_ids.get(&ch);
             (is_video && output_display_matches(selector, sink.display_type(), injected_id))
-                .then(|| (injected_id.is_none(), ch))
+                .then(|| (injected_id.is_none(), ch, sink.video_configs.first()))
         })
-        .min_by_key(|(of_the_car, _)| *of_the_car)
-        .map(|(_, ch)| ch)
+        .min_by_key(|(of_the_car, _, _)| *of_the_car)
+        .map(|(_, ch, config)| (ch, config))
 }
 
 /// Starts the HDMI output as another consumer of the decoded video. Must be called after
@@ -1701,15 +1701,27 @@ pub fn register_hdmi_output_from_sdr(
         return;
     }
     let selector = &cfg.hdmi_output_display;
-    let Some(channel) = output_channel(sdr, selector, injected_display_ids) else {
+    let Some((channel, video)) = output_channel(sdr, selector, injected_display_ids) else {
         warn!("overlay: no video channel for the HDMI output of display {selector:?}");
         return;
     };
+    let crop = cfg
+        .hdmi_output_crop_enabled
+        .then(|| crate::drm_output::Crop {
+            mode: crate::drm_output::CropMode::parse(&cfg.hdmi_output_crop_mode),
+            x: cfg.hdmi_output_crop_x as usize,
+            y: cfg.hdmi_output_crop_y as usize,
+            w: cfg.hdmi_output_crop_w as usize,
+            h: cfg.hdmi_output_crop_h as usize,
+            width_margin: video.map_or(0, |video| video.width_margin() as usize),
+            height_margin: video.map_or(0, |video| video.height_margin() as usize),
+        });
     if !crate::drm_output::configure(crate::drm_output::OutputConfig {
         path: cfg.hdmi_output_device.clone(),
         channel,
         rotation: cfg.hdmi_output_rotation,
         scaling: cfg.hdmi_output_scaling,
+        crop,
     }) {
         return;
     }
@@ -4619,18 +4631,23 @@ mod tests {
     #[test]
     fn output_prefers_the_injected_display() {
         let mut sdr = ServiceDiscoveryResponse::new();
-        for id in [3, 8] {
+        for (id, margin) in [(3, 0), (8, 100)] {
             let mut svc = crate::mitm::protos::Service::new();
             svc.set_id(id);
+            let mut config = crate::mitm::protos::VideoConfiguration::new();
+            config.set_width_margin(margin);
+            config.set_height_margin(margin / 2);
             let sink = svc.media_sink_service.mut_or_insert_default();
             sink.set_display_type(DisplayType::DISPLAY_TYPE_CLUSTER);
-            sink.video_configs.push(Default::default());
+            sink.video_configs.push(config);
             sdr.services.push(svc);
         }
         let injected = HashMap::from([(8, "cluster-1".to_string())]);
-        assert_eq!(output_channel(&sdr, "cluster", &injected), Some(8));
-        assert_eq!(output_channel(&sdr, "cluster", &HashMap::new()), Some(3));
-        assert_eq!(output_channel(&sdr, "main", &HashMap::new()), None);
+        let (channel, video) = output_channel(&sdr, "cluster", &injected).unwrap();
+        assert_eq!((channel, video.unwrap().width_margin()), (8, 100));
+        let (channel, _) = output_channel(&sdr, "cluster", &HashMap::new()).unwrap();
+        assert_eq!(channel, 3);
+        assert!(output_channel(&sdr, "main", &HashMap::new()).is_none());
     }
 
     #[test]
@@ -5115,7 +5132,7 @@ mod tests {
 
     #[test]
     fn test_starts_when_enabled_with_empty_path_or_empty_text_and_adds_text_later() {
-        use crate::mitm::protos::{MediaSinkService, Service, VideoConfiguration};
+        use crate::mitm::protos::{MediaSinkService, Service};
         let _guard = lock_test_state();
 
         // 1. Empty overlay_text_path resolves to DEFAULT_OVERLAY_TEXT_PATH and takes default config values
@@ -5718,7 +5735,7 @@ mod tests {
         display_type: DisplayType,
         display_id: u32,
     ) -> crate::mitm::protos::Service {
-        use crate::mitm::protos::{MediaSinkService, Service, VideoConfiguration};
+        use crate::mitm::protos::{MediaSinkService, Service};
         let mut svc = Service::new();
         svc.set_id(i32::from(ch));
         let mut sink = MediaSinkService::new();

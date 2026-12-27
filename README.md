@@ -298,10 +298,16 @@ to the Raspberry Pi, without a desktop (X11 or Wayland): the decoded frames go d
 ```toml
 hdmi_output_enabled = true
 hdmi_output_device = "/dev/dri/card0"
-hdmi_output_display = "main" # main, cluster, aux or the id of an injected display
-hdmi_output_rotation = 0     # clockwise: 0, 90, 180 or 270 degrees
-hdmi_output_scaling = true   # scale the image to the whole screen
-overlay_hw_accel = "auto"    # recommended: the default is the software H.264 decoder
+hdmi_output_display = "main"      # main, cluster, aux or the id of an injected display
+hdmi_output_rotation = 0          # clockwise: 0, 90, 180 or 270 degrees
+hdmi_output_scaling = true        # scale the image to the whole screen
+hdmi_output_crop_enabled = false
+hdmi_output_crop_mode = "percent" # percent or pixel, unit of the values below
+hdmi_output_crop_x = 0
+hdmi_output_crop_y = 0
+hdmi_output_crop_w = 0            # 0 = up to the edge of the frame
+hdmi_output_crop_h = 0
+overlay_hw_accel = "auto"         # recommended: the default is the software H.264 decoder
 ```
 
 `hdmi_output_enabled` is the only switch you need, no matter if you change it in the web interface,
@@ -313,9 +319,11 @@ overlay yourself elsewhere in the file, aa-proxy-rs leaves it alone. This needs 
 the HDMI driver; updating an older one is enough, the SD card does not have to be flashed again.
 The other HDMI options apply after the next Android Auto reconnect.
 
-If no screen is connected, the error is logged and Android Auto works as usual. Without scaling the
-image is centered on the screen: a smaller one is surrounded by black, a larger one is clipped on the
-edges, and a warning is logged when the sizes differ.
+If no screen is connected, the error is logged and Android Auto works as usual. The crop is taken
+from the decoded frame, before the rotation and scaling. With all four crop values set to 0, the
+margins of the display are removed and the rest is center-cropped to the aspect ratio of the screen.
+Without scaling the image is centered on the screen: a smaller one is surrounded by black, a larger
+one is clipped on the edges, and a warning is logged when the sizes differ.
 
 #### Tuning the V4L2 hardware encoder
 The defaults are the safest choice for car head units. If the picture gets blurry in motion (e.g. a scrolling map), you can experiment with these keys:

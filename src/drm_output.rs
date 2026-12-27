@@ -180,6 +180,141 @@ struct ScanoutBuffer {
     pitch: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CropMode {
+    #[default]
+    Percent,
+    Pixel,
+}
+
+impl CropMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pixel" | "pixels" | "px" => Self::Pixel,
+            _ => Self::Percent,
+        }
+    }
+}
+
+/// A rectangle of the decoded frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: usize,
+    pub top: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl Rect {
+    fn full(width: usize, height: usize) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            width: width.max(1),
+            height: height.max(1),
+        }
+    }
+}
+
+/// Selects the part of the decoded frame to show. With `x`, `y`, `w` and `h` all zero the
+/// protocol margins are removed and the rest is center-cropped to the aspect ratio of the output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Crop {
+    pub mode: CropMode,
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub width_margin: usize,
+    pub height_margin: usize,
+}
+
+/// Returns the part of a `src` sized frame which an output of the size `dst` shows.
+pub fn source_rect(
+    crop: Option<&Crop>,
+    src: (usize, usize),
+    dst: (usize, usize),
+    rotation: u16,
+) -> Rect {
+    match crop {
+        Some(crop) => crop.rect(src, dst, rotation),
+        None => Rect::full(src.0, src.1),
+    }
+}
+
+impl Crop {
+    fn rect(&self, src: (usize, usize), dst: (usize, usize), rotation: u16) -> Rect {
+        let explicit = self.x > 0 || self.y > 0 || self.w > 0 || self.h > 0;
+        match self.mode {
+            CropMode::Percent if explicit => self.percent_rect(src),
+            CropMode::Pixel if explicit => self.pixel_rect(src),
+            _ => self.auto_rect(src, dst, rotation),
+        }
+    }
+
+    fn auto_rect(
+        &self,
+        (src_w, src_h): (usize, usize),
+        (dst_w, dst_h): (usize, usize),
+        rotation: u16,
+    ) -> Rect {
+        let width_margin = self.width_margin.min(src_w.saturating_sub(1));
+        let height_margin = self.height_margin.min(src_h.saturating_sub(1));
+        let width = (src_w - width_margin).max(1);
+        let height = (src_h - height_margin).max(1);
+        // Compare in the orientation of the source.
+        let (dst_w, dst_h) = if matches!(rotation, 90 | 270) {
+            (dst_h, dst_w)
+        } else {
+            (dst_w, dst_h)
+        };
+        let (mut wanted_w, mut wanted_h) = (width, height);
+        if dst_w != 0 && dst_h != 0 {
+            if width * dst_h > height * dst_w {
+                wanted_w = (height * dst_w / dst_h).max(1);
+            } else {
+                wanted_h = (width * dst_h / dst_w).max(1);
+            }
+        }
+        Rect {
+            left: width_margin / 2 + (width - wanted_w) / 2,
+            top: height_margin / 2 + (height - wanted_h) / 2,
+            width: wanted_w,
+            height: wanted_h,
+        }
+    }
+
+    fn percent_rect(&self, (src_w, src_h): (usize, usize)) -> Rect {
+        let size = |src: usize, percent: usize| match percent {
+            0 => src.max(1),
+            percent => (src * percent.min(100) / 100).max(1),
+        };
+        let width = size(src_w, self.w);
+        let height = size(src_h, self.h);
+        Rect {
+            left: (src_w * self.x.min(100) / 100).min(src_w.saturating_sub(width)),
+            top: (src_h * self.y.min(100) / 100).min(src_h.saturating_sub(height)),
+            width,
+            height,
+        }
+    }
+
+    fn pixel_rect(&self, (src_w, src_h): (usize, usize)) -> Rect {
+        let left = self.x.min(src_w.saturating_sub(1));
+        let top = self.y.min(src_h.saturating_sub(1));
+        let size = |rest: usize, wanted: usize| match wanted {
+            0 => rest.max(1),
+            wanted => wanted.min(rest.max(1)),
+        };
+        Rect {
+            left,
+            top,
+            width: size(src_w - left, self.w),
+            height: size(src_h - top, self.h),
+        }
+    }
+}
+
 /// Limits the logging of failed page flips: a persistent error repeats with
 /// every video frame.
 #[derive(Debug, Default)]
@@ -215,6 +350,7 @@ struct DrmDevice {
     pitch: usize,
     rotation: u16,
     scaling: bool,
+    crop: Option<Crop>,
     last_unscaled_mismatch: Option<(usize, usize)>,
     flip_errors: FlipErrors,
 }
@@ -497,6 +633,7 @@ impl DrmDevice {
             pitch,
             rotation,
             scaling: config.scaling,
+            crop: config.crop,
             last_unscaled_mismatch: None,
             flip_errors: FlipErrors::default(),
         })
@@ -510,15 +647,26 @@ impl DrmDevice {
         }
         let y_stride = src_w;
         let uv_stride = src_w / 2;
+        let Rect {
+            left: crop_left,
+            top: crop_top,
+            width: crop_w,
+            height: crop_h,
+        } = source_rect(
+            self.crop.as_ref(),
+            (src_w, src_h),
+            (self.width, self.height),
+            self.rotation,
+        );
         let rotated_width = if matches!(self.rotation, 90 | 270) {
-            src_h
+            crop_h
         } else {
-            src_w
+            crop_w
         };
         let rotated_height = if matches!(self.rotation, 90 | 270) {
-            src_w
+            crop_w
         } else {
-            src_h
+            crop_h
         };
         let (
             unscaled_source_x,
@@ -562,13 +710,22 @@ impl DrmDevice {
                 for x in 0..width {
                     let coords = if scaling {
                         Some(match rotation {
-                            90 => (y * src_w / height, src_h - 1 - x * src_h / width),
-                            180 => (
-                                src_w - 1 - x * src_w / width,
-                                src_h - 1 - y * src_h / height,
+                            90 => (
+                                crop_left + y * crop_w / height,
+                                crop_top + crop_h - 1 - x * crop_h / width,
                             ),
-                            270 => (src_w - 1 - y * src_w / height, x * src_h / width),
-                            _ => (x * src_w / width, y * src_h / height),
+                            180 => (
+                                crop_left + crop_w - 1 - x * crop_w / width,
+                                crop_top + crop_h - 1 - y * crop_h / height,
+                            ),
+                            270 => (
+                                crop_left + crop_w - 1 - y * crop_w / height,
+                                crop_top + x * crop_h / width,
+                            ),
+                            _ => (
+                                crop_left + x * crop_w / width,
+                                crop_top + y * crop_h / height,
+                            ),
                         })
                     } else if x < unscaled_target_x
                         || x >= unscaled_target_x + unscaled_copy_width
@@ -580,10 +737,13 @@ impl DrmDevice {
                         let rotated_x = x - unscaled_target_x + unscaled_source_x;
                         let rotated_y = y - unscaled_target_y + unscaled_source_y;
                         Some(match rotation {
-                            90 => (rotated_y, src_h - 1 - rotated_x),
-                            180 => (src_w - 1 - rotated_x, src_h - 1 - rotated_y),
-                            270 => (src_w - 1 - rotated_y, rotated_x),
-                            _ => (rotated_x, rotated_y),
+                            90 => (crop_left + rotated_y, crop_top + crop_h - 1 - rotated_x),
+                            180 => (
+                                crop_left + crop_w - 1 - rotated_x,
+                                crop_top + crop_h - 1 - rotated_y,
+                            ),
+                            270 => (crop_left + crop_w - 1 - rotated_y, crop_top + rotated_x),
+                            _ => (crop_left + rotated_x, crop_top + rotated_y),
                         })
                     };
                     let off = dst_row + x * 4;
@@ -779,6 +939,7 @@ pub struct OutputConfig {
     /// Clockwise, in degrees.
     pub rotation: u16,
     pub scaling: bool,
+    pub crop: Option<Crop>,
 }
 
 /// Replaces the active output. Returns `false` if it does not work.
@@ -798,12 +959,13 @@ pub fn configure(config: OutputConfig) -> bool {
     match open_card(&config.path).and_then(|file| DrmDevice::open(file, &config, rotation)) {
         Ok(device) => {
             info!(
-                "{} <green>output enabled</>: {}x{} rotation={} scaling={} on {}",
+                "{} <green>output enabled</>: {}x{} rotation={} scaling={} crop={} on {}",
                 NAME,
                 device.width,
                 device.height,
                 device.rotation,
                 device.scaling,
+                device.crop.is_some(),
                 config.path.display()
             );
             *output = Some(ConfiguredOutput {
@@ -911,6 +1073,78 @@ mod tests {
         let c = 235 - 16;
         assert_eq!(((298 * c + 128) >> 8).clamp(0, 255), 255);
         assert_eq!(((298 * 0 + 128) >> 8).clamp(0, 255), 0);
+    }
+
+    fn rect(left: usize, top: usize, width: usize, height: usize) -> Rect {
+        Rect {
+            left,
+            top,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn empty_crop_removes_margins_and_keeps_the_output_aspect_ratio() {
+        let crop = Crop {
+            width_margin: 270,
+            height_margin: 344,
+            ..Crop::default()
+        };
+        assert_eq!(
+            crop.rect((1920, 1080), (400, 1280), 270),
+            rect(135, 282, 1650, 515)
+        );
+        // the same image on an unrotated output
+        assert_eq!(
+            crop.rect((1920, 1080), (1280, 400), 0),
+            rect(135, 282, 1650, 515)
+        );
+        // an image too wide for the output loses its sides
+        assert_eq!(
+            Crop::default().rect((1920, 1080), (1000, 1000), 0),
+            rect(420, 0, 1080, 1080)
+        );
+    }
+
+    #[test]
+    fn explicit_crop_matches_map_album_art_semantics() {
+        let mut crop = Crop {
+            mode: CropMode::Percent,
+            x: 25,
+            y: 25,
+            w: 50,
+            h: 50,
+            ..Crop::default()
+        };
+        assert_eq!(
+            crop.rect((800, 480), (400, 240), 0),
+            rect(200, 120, 400, 240)
+        );
+        crop = Crop {
+            mode: CropMode::Pixel,
+            x: 275,
+            y: 115,
+            w: 250,
+            h: 230,
+            ..Crop::default()
+        };
+        assert_eq!(
+            crop.rect((800, 480), (400, 240), 0),
+            rect(275, 115, 250, 230)
+        );
+        // never outside of the frame
+        crop.w = 9999;
+        crop.y = 9999;
+        assert_eq!(crop.rect((800, 480), (400, 240), 0), rect(275, 479, 525, 1));
+    }
+
+    #[test]
+    fn full_frame_without_crop() {
+        assert_eq!(
+            source_rect(None, (1920, 1080), (400, 1280), 270),
+            rect(0, 0, 1920, 1080)
+        );
     }
 
     #[test]

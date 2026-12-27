@@ -740,6 +740,16 @@ pub struct AppConfig {
     pub hdmi_output_rotation: u16,
     /// Scale the decoded frame to the HDMI mode. Disable for 1:1 output when resolutions match.
     pub hdmi_output_scaling: bool,
+    /// Crop the selected decoded frame before HDMI scaling. `percent` interprets
+    /// x/y/w/h as percentages of the decoded frame; `pixel` interprets them as
+    /// decoded-frame pixels. With all four values zero, the protocol margins are
+    /// removed and the remaining image is center-cropped to the HDMI aspect ratio.
+    pub hdmi_output_crop_enabled: bool,
+    pub hdmi_output_crop_mode: String,
+    pub hdmi_output_crop_x: u32,
+    pub hdmi_output_crop_y: u32,
+    pub hdmi_output_crop_w: u32,
+    pub hdmi_output_crop_h: u32,
     pub stats_interval: u16,
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub udc: Option<String>,
@@ -1329,6 +1339,12 @@ impl Default for AppConfig {
             hdmi_output_display: "main".to_string(),
             hdmi_output_rotation: 0,
             hdmi_output_scaling: true,
+            hdmi_output_crop_enabled: false,
+            hdmi_output_crop_mode: "percent".to_string(),
+            hdmi_output_crop_x: 0,
+            hdmi_output_crop_y: 0,
+            hdmi_output_crop_w: 0,
+            hdmi_output_crop_h: 0,
             stats_interval: 0,
             udc: None,
             usb_stick: None,
@@ -1812,6 +1828,12 @@ impl AppConfig {
         doc["hdmi_output_display"] = value(self.hdmi_output_display.trim().to_string());
         doc["hdmi_output_rotation"] = value(self.hdmi_output_rotation as i64);
         doc["hdmi_output_scaling"] = value(self.hdmi_output_scaling);
+        doc["hdmi_output_crop_enabled"] = value(self.hdmi_output_crop_enabled);
+        doc["hdmi_output_crop_mode"] = value(self.hdmi_output_crop_mode.to_string());
+        doc["hdmi_output_crop_x"] = value(self.hdmi_output_crop_x as i64);
+        doc["hdmi_output_crop_y"] = value(self.hdmi_output_crop_y as i64);
+        doc["hdmi_output_crop_w"] = value(self.hdmi_output_crop_w as i64);
+        doc["hdmi_output_crop_h"] = value(self.hdmi_output_crop_h as i64);
         doc["stats_interval"] = value(self.stats_interval as i64);
         if let Some(udc) = &self.udc {
             doc["udc"] = value(udc);
