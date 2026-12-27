@@ -474,6 +474,35 @@ with the log messages to look for and the values that worked, e.g. for:
 The USB gadget options, including `usb_gadget_write_transfer_bytes` for larger USB transfers, are
 described in the [configuration options](https://aa-proxy.github.io/docs/config-options#usb-gadget-options).
 
+### Head units that are slow to start Android Auto
+Some head units, like the VW MIB3 unit in the ID. Buzz, first browse the dongle as a USB (MTP)
+device and send the Android Auto start request up to a minute later. The phone gives up on an idle
+connection before that, so the session ends with `unexpected transfer stall`, or the phone is gone
+when the car is finally ready. These options keep the phone ready while the car takes its time.
+All are off by default and apply from the next Android Auto connection.
+
+| Option | Default | What it does |
+|---|---|---|
+| `early_version_exchange` | `false` | Exchanges the protocol version with the phone as soon as it connects and answers the car's version request from that reply, like the AAWireless firmware. It asks the phone with the version the car sent last, saved in `/data/aa-proxy-rs/last-hu-version`; until the car has asked once, that is 1.5 (what VW MIB3 sends). |
+| `early_md_tls` | `false` | Also finishes the TLS handshake with the phone right away. Needs `early_version_exchange` and MITM mode. |
+| `early_md_refresh_secs` | `0` (off) | When the car still hasn't started Android Auto after this many seconds (5–600; not used with the keepalive), or the phone drops the connection, reconnects only the phone with a new Bluetooth handshake. The USB side stays up. Needs `early_md_tls`. |
+| `early_md_keepalive_secs` | `0` (off) | Keeps the phone connected while waiting: it gets AUTH_COMPLETE early and a ping every this many seconds (1–30), and its first request is held for the car. It is reconnected only when it stops answering for 5 intervals. Needs `early_md_refresh_secs`. |
+| `early_md_wait_for_car` | `false` | Instead of the keepalive: holds the version exchange and TLS until the car asks for Android Auto. Use with `early_md_refresh_secs`. |
+
+The phone is kept only as long as the USB side waits for the car, which follows
+`usb_gadget_accessory_start_wait_secs` and `usb_gadget_enable_wait_secs`. With their defaults that
+is about 8 s, so these options also need longer USB waits: with the values below it is about 200 s.
+
+Values that worked on a VW ID. Buzz with a Galaxy S23 Ultra:
+```toml
+early_version_exchange = true
+early_md_tls = true
+early_md_refresh_secs = 15
+early_md_keepalive_secs = 2
+usb_gadget_accessory_start_wait_secs = 90
+usb_gadget_enable_wait_secs = 30
+```
+
 ## Connecting to Desktop Head Unit (DHU)
 
 You can test and use **aa-proxy-rs** with Google's **Desktop Head Unit (DHU)** in two ways:
