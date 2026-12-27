@@ -1805,6 +1805,9 @@ fn main() -> Result<()> {
             NAME, config.startup_delay
         );
     }
+    if config.early_version_exchange {
+        aa_proxy_rs::mitm::load_last_hu_version();
+    }
 
     if web_only {
         info!(

@@ -1587,10 +1587,67 @@ pub fn describe_raw_version_frame(pkt: &Packet) -> String {
 }
 
 /// Last VERSION_REQUEST version the car sent, as major << 16 | minor. The early version exchange
-/// asks the phone with it, so the phone sees the version the car will ask with. Until the car has
-/// asked once since boot it is 1.5, what the VW MIB3 head unit sends (seen in the AAWireless log).
+/// asks the phone with it, so the phone sees the version the car will ask with. It is saved in
+/// LAST_HU_VERSION_FILE and loaded at startup (load_last_hu_version()), so the first session
+/// after a boot asks with the car's version too. Without a saved version it is 1.5, what the
+/// VW MIB3 head unit sends (seen in the AAWireless log).
 pub static LAST_HU_VERSION: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new((1 << 16) | 5);
+
+/// Where the car's last VERSION_REQUEST version is kept between boots, as "major.minor".
+pub const LAST_HU_VERSION_FILE: &str = "/data/aa-proxy-rs/last-hu-version";
+
+/// Parses a "major.minor" version, as written by format_hu_version().
+pub fn parse_hu_version(s: &str) -> Option<u32> {
+    let (major, minor) = s.trim().split_once('.')?;
+    let major: u16 = major.parse().ok()?;
+    let minor: u16 = minor.parse().ok()?;
+    Some(((major as u32) << 16) | minor as u32)
+}
+
+/// Formats a major << 16 | minor version as "major.minor".
+pub fn format_hu_version(version: u32) -> String {
+    format!("{}.{}", version >> 16, version & 0xffff)
+}
+
+/// Loads the car's last version from LAST_HU_VERSION_FILE, if it was saved in an earlier run.
+pub fn load_last_hu_version() {
+    let Some(version) = std::fs::read_to_string(LAST_HU_VERSION_FILE)
+        .ok()
+        .and_then(|s| parse_hu_version(&s))
+    else {
+        return;
+    };
+    LAST_HU_VERSION.store(version, Ordering::Relaxed);
+    info!(
+        "{} early version exchange: using the car's last saved version {}",
+        get_name(ProxyType::MobileDevice),
+        format_hu_version(version)
+    );
+}
+
+/// Remembers the version the car asked with, and saves it when it changed, so the flash is
+/// written only when the car (or its software) changes.
+fn remember_hu_version(version: u32) {
+    if LAST_HU_VERSION.swap(version, Ordering::Relaxed) == version {
+        return;
+    }
+    tokio::spawn(async move {
+        let path = std::path::Path::new(LAST_HU_VERSION_FILE);
+        if let Some(dir) = path.parent() {
+            let _ = tokio::fs::create_dir_all(dir).await;
+        }
+        let text = format!("{}\n", format_hu_version(version));
+        if let Err(e) = tokio::fs::write(path, text).await {
+            warn!(
+                "{} cannot save the car's version to {}: {}",
+                get_name(ProxyType::HeadUnit),
+                LAST_HU_VERSION_FILE,
+                e
+            );
+        }
+    });
+}
 
 pub fn build_raw_version_request(major: u16, minor: u16) -> Packet {
     let mut payload = (MESSAGE_VERSION_REQUEST as u16).to_be_bytes().to_vec();
@@ -4925,7 +4982,12 @@ pub async fn proxy<D: IoDeviceTrait>(
             describe_raw_version_frame(&pkt)
         );
         if let Some(v) = raw_version_frame(&pkt).filter(|v| v.is_request) {
-            LAST_HU_VERSION.store(((v.major as u32) << 16) | v.minor as u32, Ordering::Relaxed);
+            let version = ((v.major as u32) << 16) | v.minor as u32;
+            if cfg.early_version_exchange {
+                remember_hu_version(version);
+            } else {
+                LAST_HU_VERSION.store(version, Ordering::Relaxed);
+            }
         }
         maybe_override_raw_control_protocol_version(proxy_type, "HU rxr -> MD tx", &mut pkt, &cfg);
         let _ = pkt_debug(
@@ -5770,6 +5832,20 @@ pub async fn proxy<D: IoDeviceTrait>(
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn hu_version_round_trips() {
+        assert_eq!(parse_hu_version("1.5\n"), Some((1 << 16) | 5));
+        assert_eq!(
+            parse_hu_version(&format_hu_version((1 << 16) | 7)),
+            Some((1 << 16) | 7)
+        );
+        assert_eq!(format_hu_version((2 << 16) | 10), "2.10");
+        assert_eq!(parse_hu_version(""), None);
+        assert_eq!(parse_hu_version("1"), None);
+        assert_eq!(parse_hu_version("1.x"), None);
+        assert_eq!(parse_hu_version("70000.1"), None);
+    }
 
     fn test_ctx() -> ModifyContext {
         let (ev_tx, _) = mpsc::channel(1);
