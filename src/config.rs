@@ -848,6 +848,11 @@ pub struct AppConfig {
     /// forwarding it. The phone then never sits idle waiting for a car that is slow to start the
     /// USB accessory (what the AAWireless firmware does). Default: false.
     pub early_version_exchange: bool,
+    /// With early_version_exchange and mitm: also finish the MITM's TLS handshake with the
+    /// phone right after the version exchange, instead of when the car starts the USB
+    /// accessory. Avoids a phone that stops answering after a long wait. Default: false.
+    #[serde(default)]
+    pub early_md_tls: bool,
     pub stop_on_disconnect: bool,
     pub waze_lht_workaround: bool,
     /// Synthesize a roundabout exit angle and substitute ROUNDABOUT_ENTER_AND_EXIT_CW/CCW
@@ -1342,6 +1347,7 @@ impl Default for AppConfig {
             media_tap_keyframe_toggle: false,
             change_usb_order: false,
             early_version_exchange: false,
+            early_md_tls: false,
             stop_on_disconnect: false,
             waze_lht_workaround: false,
             roundabout_angle_synthesis_enabled: false,
@@ -1824,6 +1830,7 @@ impl AppConfig {
         doc["media_tap_keyframe_toggle"] = value(self.media_tap_keyframe_toggle);
         doc["change_usb_order"] = value(self.change_usb_order);
         doc["early_version_exchange"] = value(self.early_version_exchange);
+        doc["early_md_tls"] = value(self.early_md_tls);
         doc["stop_on_disconnect"] = value(self.stop_on_disconnect);
         doc["waze_lht_workaround"] = value(self.waze_lht_workaround);
         doc["roundabout_angle_synthesis_enabled"] = value(self.roundabout_angle_synthesis_enabled);

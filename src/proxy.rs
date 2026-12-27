@@ -972,6 +972,40 @@ pub async fn io_loop(
             }
         }
 
+        // Early phone-side TLS (see AppConfig::early_md_tls): finish the MITM's TLS handshake
+        // with the phone now too, so the phone never waits on a car that starts late.
+        #[allow(unused_mut)]
+        let mut early_md_tls: Option<(crate::ssl::AaConnection, crate::ssl::SslMemBuf)> = None;
+        #[cfg(not(feature = "io-uring"))]
+        {
+            if config.early_md_tls
+                && config.mitm
+                && !config.runtime_mitm_failed
+                && early_version_response.is_some()
+            {
+                if let Some(stream) = md_tcp.as_mut() {
+                    match crate::mitm::early_md_tls_handshake(stream, &config).await {
+                        Ok(tls) => early_md_tls = Some(tls),
+                        Err(e) => {
+                            error!("{} 🔴 early phone TLS handshake failed: {}", NAME, e);
+                            if let Some(cancel) = bridge_cancel.take() {
+                                cancel.cancel();
+                            }
+                            drop(md_tcp.take());
+                            if let Some(mac) = client_mac {
+                                let _ = Command::new("/usr/bin/hostapd_cli")
+                                    .args(&["disassociate", &mac.to_string()])
+                                    .spawn();
+                            }
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            let _ = need_restart.send(None);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
         let bt_car_wifi_mitm_hu_tcp = config.bt_wireless_proxy
             && matches!(
                 config
@@ -1247,6 +1281,7 @@ pub async fn io_loop(
             media_tap_endpoints.clone(),
             ws_event_tx.clone(),
             None,
+            None,
         ));
         from_stream = spawn!(proxy(
             ProxyType::MobileDevice,
@@ -1269,6 +1304,7 @@ pub async fn io_loop(
             media_tap_endpoints.clone(),
             ws_event_tx.clone(),
             early_version_response.take(),
+            early_md_tls.take(),
         ));
 
         // Thread for monitoring transfer

@@ -4504,6 +4504,81 @@ fn ssl_encapsulate(outgoing: Vec<u8>) -> Packet {
     }
 }
 
+/// Early phone-side TLS (see AppConfig::early_md_tls): right after the early version exchange,
+/// do the MITM's TLS client handshake with the phone on the raw TCP stream, while the phone is
+/// still fresh. The MD proxy later reuses the finished connection, so a car that starts the USB
+/// accessory late no longer leaves the phone waiting for a ClientHello.
+#[cfg(not(feature = "io-uring"))]
+pub async fn early_md_tls_handshake(
+    stream: &mut tokio::net::TcpStream,
+    cfg: &AppConfig,
+) -> Result<(AaConnection, SslMemBuf)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let name = get_name(ProxyType::MobileDevice);
+    let started = std::time::Instant::now();
+    let tls_backend = TlsBackend::from_config(&cfg.tls_backend);
+    let (mut ssl_conn, mut mem_buf) =
+        crate::ssl::ssl_builder(tls_backend, ProxyType::MobileDevice, KEYS_PATH)?;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut step: u32 = 0;
+        loop {
+            ssl_conn
+                .process(&mut mem_buf)
+                .map_err(|e| format!("TLS error: {}", e))?;
+            step += 1;
+            info!(
+                "{} 🔒 early phone TLS stage #{}: {}",
+                name,
+                step,
+                ssl_conn.state_string()
+            );
+            let outgoing = mem_buf.drain_outgoing();
+            if !outgoing.is_empty() {
+                let pkt = ssl_encapsulate(outgoing);
+                let len = pkt.payload.len();
+                if len > u16::MAX as usize {
+                    return Err(format!("TLS record too large for one frame: {} bytes", len).into());
+                }
+                let mut frame = Vec::with_capacity(HEADER_LENGTH + len);
+                frame.extend_from_slice(&[pkt.channel, pkt.flags, (len >> 8) as u8, len as u8]);
+                frame.extend_from_slice(&pkt.payload);
+                stream.write_all(&frame).await?;
+            }
+            if !ssl_conn.is_handshaking() {
+                break;
+            }
+            let mut header = [0u8; HEADER_LENGTH];
+            stream.read_exact(&mut header).await?;
+            let (channel, flags) = (header[0], header[1]);
+            if flags & FRAME_TYPE_MASK != FRAME_TYPE_MASK {
+                return Err(format!("phone sent a fragmented frame (flags {:#04x})", flags).into());
+            }
+            let mut payload = vec![0u8; u16::from_be_bytes([header[2], header[3]]) as usize];
+            stream.read_exact(&mut payload).await?;
+            let pkt = Packet {
+                channel,
+                flags,
+                final_length: None,
+                payload,
+            };
+            pkt.ssl_decapsulate_write(&mut mem_buf).await?;
+        }
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await
+    .map_err(|_| "phone did not finish the TLS handshake within 5 s")??;
+
+    info!(
+        "{} 🔒 early phone TLS complete after {} ms, negotiated cipher: <b><blue>{}</>",
+        name,
+        started.elapsed().as_millis(),
+        ssl_conn.cipher_suite(),
+    );
+    Ok((ssl_conn, mem_buf))
+}
+
 // ssl_builder is now in ssl_rustls.rs
 
 /// runtime musl detection
@@ -4646,6 +4721,7 @@ pub async fn proxy<D: IoDeviceTrait>(
     media_tap_endpoints: SharedMediaTapEndpoints,
     ws_event_tx: BroadcastSender<ServerEvent>,
     early_version_response: Option<Packet>,
+    early_md_tls: Option<(AaConnection, SslMemBuf)>,
 ) -> Result<()> {
     let cfg = config.read().await.clone();
     let passthrough = !cfg.mitm || cfg.runtime_mitm_failed;
@@ -4711,12 +4787,14 @@ pub async fn proxy<D: IoDeviceTrait>(
         }
     }
 
+    // Early phone-side TLS: the MD connection was already set up in io_loop.
+    let md_tls_done_early = early_md_tls.is_some();
     let tls_backend = TlsBackend::from_config(&cfg.tls_backend);
-    let (mut ssl_conn, mut mem_buf) = match crate::ssl::ssl_builder(
-        tls_backend,
-        proxy_type,
-        KEYS_PATH,
-    ) {
+    let built = match early_md_tls {
+        Some(tls) => Ok(tls),
+        None => crate::ssl::ssl_builder(tls_backend, proxy_type, KEYS_PATH),
+    };
+    let (mut ssl_conn, mut mem_buf) = match built {
         Ok(s) => s,
         Err(e) => {
             error!(
@@ -4896,9 +4974,17 @@ pub async fn proxy<D: IoDeviceTrait>(
             tx.send(pkt).await?;
         }
 
-        // doing SSL handshake
+        if md_tls_done_early {
+            info!(
+                "{} 🔒 using the phone TLS session set up early, cipher: <b><blue>{}</>",
+                get_name(proxy_type),
+                ssl_conn.cipher_suite(),
+            );
+        }
+
+        // doing SSL handshake (skipped when it was already done early)
         let mut step: u32 = 0;
-        loop {
+        while !md_tls_done_early {
             match ssl_conn.process(&mut mem_buf) {
                 Err(e) => {
                     error!(

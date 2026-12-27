@@ -425,6 +425,11 @@
           "description": "Exchange the Android Auto protocol version with the phone as soon as it connects, then answer the car's version request from that reply (what AAWireless does). For cars that are slow to start the USB accessory. Default: false.",
           "advanced": true
         },
+        "early_md_tls": {
+          "typ": "boolean",
+          "description": "With early version exchange and MITM on: also finish the TLS handshake with the phone right after it connects, instead of when the car starts Android Auto. For cars that start late, where the phone stops answering. Default: false.",
+          "advanced": true
+        },
         "startup_delay": {
           "typ": "integer",
           "description": "Delay the launch of `aa-proxy-rs` by a specified number of seconds (range: 0–254). Default: 0. Intended for specific scenarios (e.g. non-standard head units).",
