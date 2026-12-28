@@ -90,3 +90,10 @@ A change that is small and works well on one setup can break another one. Keep t
 
 - Document user-visible features in `README.md`, including the defaults and whether a change
   applies immediately or after an Android Auto reconnect.
+- Details about specific head units or cars (required options, values that worked, symptoms, log
+  messages to look for) do not belong in `README.md`. Put them in `head-units.md` in the separate
+  documentation repository (https://github.com/aa-proxy/docs, published at
+  https://aa-proxy.github.io/docs/head-units), with a row in its symptom table. In `README.md` add
+  at most one bullet to the "Settings for specific head units" list, which links there.
+- When a pull request adds such details to `README.md`, move them to the documentation in a separate
+  commit. Publish the documentation first, so that the link from `README.md` works.
