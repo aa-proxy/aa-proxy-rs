@@ -202,6 +202,8 @@ pub struct ModifyContext {
     pub(crate) injected_service_ids: HashSet<i32>,
     /// Channels corresponding to injected services that must never be forwarded to HU.
     pub(crate) injected_channels: HashSet<u8>,
+    /// Injected input-source channels whose key-binding requests are answered locally.
+    pub(crate) injected_input_channels: HashSet<u8>,
     /// Channel of the synthetic navigation_status_service (inject_navigation_status).
     pub(crate) injected_nav_channel: Option<u8>,
     /// Message ids already seen on the synthetic navigation channel (logged once each).
@@ -2447,6 +2449,30 @@ fn location_to_json(loc: &protos::LocationData) -> serde_json::Value {
     })
 }
 
+fn is_injected_input_binding_request(pkt: &Packet, input_channels: &HashSet<u8>) -> bool {
+    pkt.payload.len() >= 2
+        && input_channels.contains(&pkt.channel)
+        && (pkt.flags & FRAME_TYPE_MASK) == FRAME_TYPE_MASK
+        && u16::from_be_bytes([pkt.payload[0], pkt.payload[1]])
+            == InputMessageId::INPUT_MESSAGE_KEY_BINDING_REQUEST as u16
+}
+
+fn build_input_binding_response(channel: u8) -> Result<Packet> {
+    let mut response = KeyBindingResponse::new();
+    response.set_status(MessageStatus::STATUS_SUCCESS as i32);
+
+    let mut payload = response.write_to_bytes()?;
+    let message_id = InputMessageId::INPUT_MESSAGE_KEY_BINDING_RESPONSE as u16;
+    payload.splice(0..0, message_id.to_be_bytes());
+
+    Ok(Packet {
+        channel,
+        flags: ENCRYPTED | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
+        final_length: None,
+        payload,
+    })
+}
+
 /// packet modification hook
 pub async fn pkt_modify_hook(
     proxy_type: ProxyType,
@@ -4086,6 +4112,7 @@ pub async fn pkt_modify_hook(
                     if let Some(input_service_id) = injected.input_service_id {
                         ctx.injected_service_ids.insert(input_service_id);
                         ctx.injected_channels.insert(input_service_id as u8);
+                        ctx.injected_input_channels.insert(input_service_id as u8);
                         added_service_count += 1;
                     }
                 }
@@ -5255,6 +5282,7 @@ pub async fn proxy<D: IoDeviceTrait>(
         hu_service_ids: HashSet::new(),
         injected_service_ids: HashSet::new(),
         injected_channels: HashSet::new(),
+        injected_input_channels: HashSet::new(),
         injected_nav_channel: None,
         injected_nav_seen: HashSet::new(),
         injected_bluetooth_channel: None,
@@ -5380,6 +5408,29 @@ pub async fn proxy<D: IoDeviceTrait>(
                 } else {
                     None
                 };
+
+                if is_injected_input_binding_request(&pkt, &ctx.injected_input_channels) {
+                    match KeyBindingRequest::parse_from_bytes(&pkt.payload[2..]) {
+                        Ok(_) => {
+                            pkt = build_input_binding_response(pkt.channel)?;
+                            info!(
+                                "{} synthesized INPUT_MESSAGE_KEY_BINDING_RESPONSE on injected input channel <b>{:#04x}</>",
+                                get_name(proxy_type),
+                                pkt.channel
+                            );
+                            tx.send(pkt).await?;
+                        }
+                        Err(err) => {
+                            warn!(
+                                "{} dropping malformed INPUT_MESSAGE_KEY_BINDING_REQUEST on injected input channel <b>{:#04x}</>: {}",
+                                get_name(proxy_type),
+                                pkt.channel,
+                                err
+                            );
+                        }
+                    }
+                    continue;
+                }
 
                 if let Some(action) = bt_maybe_handle_real_hu_passthrough_packet(
                     proxy_type,
@@ -5876,6 +5927,7 @@ mod tests {
             hu_service_ids: HashSet::new(),
             injected_service_ids: HashSet::new(),
             injected_channels: HashSet::new(),
+            injected_input_channels: HashSet::new(),
             injected_nav_channel: None,
             injected_nav_seen: HashSet::new(),
             injected_bluetooth_channel: None,
@@ -5905,6 +5957,39 @@ mod tests {
             final_length,
             payload: payload.to_vec(),
         }
+    }
+
+    #[test]
+    fn injected_input_binding_request_routes_only_to_matching_channel() {
+        let mut request = KeyBindingRequest::new();
+        request.keycodes.push(19);
+        let mut payload = request.write_to_bytes().expect("KeyBindingRequest");
+        let message_id = InputMessageId::INPUT_MESSAGE_KEY_BINDING_REQUEST as u16;
+        payload.splice(0..0, [(message_id >> 8) as u8, message_id as u8]);
+        let pkt = test_packet(0x0f, FRAME_TYPE_FIRST | FRAME_TYPE_LAST, None, &payload);
+        let injected_input_channels = HashSet::from([0x0f]);
+
+        assert!(is_injected_input_binding_request(
+            &pkt,
+            &injected_input_channels
+        ));
+        assert!(!is_injected_input_binding_request(
+            &test_packet(0x03, FRAME_TYPE_FIRST | FRAME_TYPE_LAST, None, &payload,),
+            &injected_input_channels
+        ));
+    }
+
+    #[test]
+    fn input_binding_response_is_success_on_same_channel() {
+        let response = build_input_binding_response(0x0f).expect("KeyBindingResponse");
+        assert_eq!(response.channel, 0x0f);
+        assert_eq!(
+            u16::from_be_bytes([response.payload[0], response.payload[1]]),
+            InputMessageId::INPUT_MESSAGE_KEY_BINDING_RESPONSE as u16
+        );
+        let parsed = KeyBindingResponse::parse_from_bytes(&response.payload[2..])
+            .expect("parse KeyBindingResponse");
+        assert_eq!(parsed.status(), MessageStatus::STATUS_SUCCESS as i32);
     }
 
     #[test]
