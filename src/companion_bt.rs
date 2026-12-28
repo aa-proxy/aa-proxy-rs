@@ -19,7 +19,9 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::WriteHalf;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 const NAME: &str = "<i><bright-black> companion_bt: </>";
 const COMPANION_RFCOMM_CHANNEL: u16 = 23;
@@ -434,10 +436,22 @@ async fn handle_client(stream: Stream, state: AppState) -> Result<()> {
         }
     }
 
-    spawn_event_forwarder(writer.clone(), subscriptions.clone(), state.clone());
+    // Aborted when dropped: it must not outlive the client, its half of the stream would keep the
+    // connection open.
+    let mut event_forwarder = JoinSet::new();
+    event_forwarder.spawn(forward_events(
+        writer.clone(),
+        subscriptions.clone(),
+        state.clone(),
+    ));
 
     loop {
-        let frame = read_frame(&mut reader).await?;
+        let frame = tokio::select! {
+            frame = read_frame(&mut reader) => frame?,
+            _ = event_forwarder.join_next() => {
+                return Err("event forwarder ended, closing the connection".into());
+            }
+        };
 
         match frame.op {
             COMPANION_OP_AUTH_STATUS => {
@@ -793,42 +807,42 @@ async fn handle_client(stream: Stream, state: AppState) -> Result<()> {
     }
 }
 
-fn spawn_event_forwarder(
+/// Sends the subscribed events to the client. Returns when that is not possible anymore.
+async fn forward_events(
     writer: SharedWriter,
     subscriptions: Arc<Mutex<HashSet<String>>>,
     state: AppState,
 ) {
-    tokio::spawn(async move {
-        let mut rx = state.ws_event_tx.subscribe();
-        loop {
-            let event = match rx.recv().await {
-                Ok(event) => event,
-                Err(e) => {
-                    warn!("{} event receiver ended: {}", NAME, e);
-                    break;
-                }
-            };
-
-            let subscribed = {
-                let subscriptions = subscriptions.lock().await;
-                subscriptions.contains(&event.topic)
-            };
-            if !subscribed {
+    let mut rx = state.ws_event_tx.subscribe();
+    loop {
+        let event = match rx.recv().await {
+            Ok(event) => event,
+            Err(RecvError::Lagged(count)) => {
+                warn!("{} client too slow, {} events skipped", NAME, count);
                 continue;
             }
+            Err(RecvError::Closed) => return,
+        };
 
-            let payload = TopicEventPayload {
-                topic: event.topic,
-                payload: event.payload,
-            };
-            if let Err(e) =
-                write_json_frame(writer.clone(), COMPANION_OP_ON_TOPIC_EVENT, 0, &payload).await
-            {
-                warn!("{} failed to forward event over BT: {}", NAME, e);
-                break;
-            }
+        let subscribed = {
+            let subscriptions = subscriptions.lock().await;
+            subscriptions.contains(&event.topic)
+        };
+        if !subscribed {
+            continue;
         }
-    });
+
+        let payload = TopicEventPayload {
+            topic: event.topic,
+            payload: event.payload,
+        };
+        if let Err(e) =
+            write_json_frame(writer.clone(), COMPANION_OP_ON_TOPIC_EVENT, 0, &payload).await
+        {
+            warn!("{} failed to forward event over BT: {}", NAME, e);
+            return;
+        }
+    }
 }
 
 async fn write_error(writer: SharedWriter, request_id: u64, error: String) -> Result<()> {
