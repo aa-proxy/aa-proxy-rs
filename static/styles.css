@@ -2202,6 +2202,49 @@ html {background-color:#0a0e14;}
 .sdr-info-service summary:hover,#sdr-info-raw-panel summary:hover{color:#93eadf}
 .sdr-info-card .sdr-info-subsection h4{color:#9be2d8}
 
+/* Shortcuts to the configuration sections: a column of lines next to the right
+   rail, with the title shown on hover. On mobile a row below the top bar. */
+.config-section-nav {
+  position:fixed;top:50%;right:calc(var(--rail-width) + 4px);z-index:950;
+  transform:translateY(-50%);
+  display:flex;flex-direction:column;align-items:flex-end;
+  max-height:calc(100vh - 32px);
+}
+.config-section-nav button {
+  flex:0 1 34px;min-height:0;width:26px;margin:0;padding:0;
+  position:relative;border:0;background:none;box-shadow:none;cursor:pointer;
+}
+.config-section-nav button::before {
+  content:"";position:absolute;right:4px;top:12%;bottom:12%;width:6px;
+  border-radius:8px;background:rgba(148,163,184,.6);
+}
+.config-section-nav button:hover::before,
+.config-section-nav button:focus-visible::before {width:9px;background:var(--accent);}
+.config-section-nav button:focus-visible {outline:2px solid #74ede0;}
+.config-section-nav button::after {
+  content:attr(data-label);position:absolute;right:calc(100% + 4px);top:50%;
+  transform:translateY(-50%);display:none;pointer-events:none;white-space:nowrap;
+  padding:6px 9px;border:1px solid var(--border);border-radius:7px;
+  background:rgba(5,12,22,.94);color:#e6edf3;font-size:.74rem;font-weight:500;
+}
+.config-section-nav button:hover::after,
+.config-section-nav button:focus-visible::after {display:block;}
+.config-grid > .config-card-wrapper {scroll-margin-top:16px;}
+@media (max-width:900px) {
+  .config-section-nav {
+    top:70px;left:0;right:0;transform:none;
+    flex-direction:row;background:rgba(10,14,20,.92);
+  }
+  #config-page {padding-top:32px;}
+  .config-section-nav button {flex:1 1 0;height:32px;}
+  .config-section-nav button::before {left:4px;right:4px;top:13px;bottom:13px;width:auto;}
+  .config-section-nav button:hover::before,
+  .config-section-nav button:focus-visible::before {width:auto;}
+  .config-section-nav button:hover::after,
+  .config-section-nav button:focus-visible::after {display:none;}
+  .config-grid > .config-card-wrapper {scroll-margin-top:114px;}
+}
+
 /* Vector Canvas background. The editable text remains a separate HTML overlay. */
 .aa-preview-frame .aa-preview-canvas {position:absolute;inset:0;display:block;width:100%;height:100%;pointer-events:none;z-index:0;}
 .aa-preview-frame .aa-preview-guide {position:absolute;inset:4%;border:1px dashed #75f4ee;z-index:1;pointer-events:none;box-shadow:0 0 0 1px #0c171f77;}

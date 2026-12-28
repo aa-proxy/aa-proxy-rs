@@ -24,7 +24,27 @@
     window.scrollTo(0, 0);
     document.dispatchEvent(new CustomEvent('dashboard-page', { detail: { page } }));
   }
+  // Shortcuts to the sections of the configuration page.
+  function setupSectionNav() {
+    const nav = document.getElementById('config-section-nav');
+    for (const wrapper of document.querySelectorAll('#config-page .config-grid > .config-card-wrapper')) {
+      const summary = wrapper.querySelector(':scope > details > summary');
+      if (!summary) continue;
+      const title = summary.textContent.replace(/\s+/g, ' ').trim();
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.label = title;
+      button.setAttribute('aria-label', title);
+      if (wrapper.dataset.advanced === 'true') button.dataset.advanced = 'true';
+      button.addEventListener('click', () => {
+        wrapper.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        summary.focus({ preventScroll: true });
+      });
+      nav.append(button);
+    }
+  }
   document.addEventListener('DOMContentLoaded', () => {
+    setupSectionNav();
     for (const btn of document.querySelectorAll('.page-tab')) {
       btn.addEventListener('click', () => {
         const page = btn.dataset.page;
