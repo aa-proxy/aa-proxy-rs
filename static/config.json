@@ -484,7 +484,7 @@
           "values": {
             "inject_displays_file": {
               "typ": "string",
-              "description": "TOML file used to store injected display service profiles. Supports multiple main/cluster/auxiliary media sink entries. Display IDs are assigned automatically from the current SDR. Default: `/data/aa-proxy-rs/inject-displays.toml`. Supersedes the legacy `inject_display_types` / `inject_cluster_*` / `inject_aux_*` fields below (kept for backward compatibility but ignored at runtime)."
+              "description": "TOML file used to store injected display service profiles and optional outputs to the screens of this device (`outputs`, see README). Supports multiple main/cluster/auxiliary media sink entries. Display IDs are assigned automatically from the current SDR. Default: `/data/aa-proxy-rs/inject-displays.toml`. Supersedes the legacy `inject_display_types` / `inject_cluster_*` / `inject_aux_*` fields below (kept for backward compatibility but ignored at runtime)."
             }
           }
         },
@@ -784,7 +784,7 @@
           "values": {
             "hdmi_output_enabled": {
               "typ": "boolean",
-              "description": "Show the Android Auto video on a screen connected to the Raspberry Pi. No X11/Wayland desktop is needed and the head unit still gets the original video. Disabled by default. On Raspberry Pi images this also switches HDMI on or off in `config.txt` on the boot partition: reboot the device after changing this option."
+              "description": "Show the Android Auto video on a screen connected to the Raspberry Pi. No X11/Wayland desktop is needed and the head unit still gets the original video. Disabled by default. On Raspberry Pi images this also switches HDMI on or off in `config.txt` on the boot partition: reboot the device after changing this option. The other options below are not used if `inject_displays_file` defines `outputs`."
             },
             "hdmi_output_device": {
               "typ": "string",

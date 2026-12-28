@@ -325,6 +325,29 @@ margins of the display are removed and the rest is center-cropped to the aspect 
 Without scaling the image is centered on the screen: a smaller one is surrounded by black, a larger
 one is clipped on the edges, and a warning is logged when the sizes differ.
 
+To use more screens at the same time, define them as `outputs` in the `inject_displays_file`
+(`inject-displays.toml`). As soon as there is any, the `hdmi_output_*` options above are not used,
+except that `hdmi_output_enabled` still switches HDMI on in `config.txt`:
+
+```toml
+[[outputs]]
+id = "hdmi-1"            # name used in the logs
+enabled = true           # default: false
+device = "/dev/dri/card0"
+connector = "HDMI-A-1"   # as in /sys/class/drm; the first connected one if empty
+display = "cluster-1"
+rotation = 270           # rotation, scaling and crop_* work like the options above
+scaling = true
+crop_enabled = false
+
+[[outputs]]
+id = "dsi-1"
+enabled = true
+device = "/dev/dri/card0"
+connector = "DSI-1"
+display = "auxiliary-1"
+```
+
 #### Tuning the V4L2 hardware encoder
 The defaults are the safest choice for car head units. If the picture gets blurry in motion (e.g. a scrolling map), you can experiment with these keys:
 ```json

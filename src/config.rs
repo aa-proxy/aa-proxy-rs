@@ -693,7 +693,8 @@ pub struct AppConfig {
     pub sdr_ui_override_autocreate_profiles: bool,
     /// TOML file that stores per-vehicle and optional per-phone SDR UI overrides.
     pub sdr_ui_override_file: PathBuf,
-    /// TOML file used to store injected display service profiles. Display IDs are assigned automatically from the current SDR.
+    /// TOML file used to store injected display profiles and optional DRM/KMS outputs.
+    /// Display IDs are assigned automatically from the current SDR.
     pub inject_displays_file: PathBuf,
     /// Enable the H.264 text overlay (decode -> draw -> re-encode of the phone video).
     /// Disabled by default; when false the video path is completely untouched.
@@ -730,7 +731,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub overlay_v4l2_encoder: String,
     /// Show the decoded Android Auto video on the HDMI output of the board (DRM/KMS).
-    /// Disabled by default; applies on the next Android Auto session.
+    /// Disabled by default; applies on the next Android Auto session. The `hdmi_output_*` options
+    /// are not used if `inject_displays_file` defines `outputs`.
     pub hdmi_output_enabled: bool,
     /// DRM device used for direct HDMI output (normally `/dev/dri/card0` on Raspberry Pi).
     pub hdmi_output_device: PathBuf,

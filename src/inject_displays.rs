@@ -1,6 +1,9 @@
+use crate::config::AppConfig;
+use crate::drm_output::{Crop, CropMode};
 use crate::mitm::protos::{DisplayType, KeyCode, VideoCodecResolutionType, VideoFrameRateType};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use simplelog::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -178,6 +181,9 @@ pub struct InjectDisplaysFile {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub displays: Vec<InjectDisplayProfile>,
+    /// Screens connected to this device. If empty, the `hdmi_output_*` options are used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<DrmOutputProfile>,
 }
 
 impl Default for InjectDisplaysFile {
@@ -185,6 +191,50 @@ impl Default for InjectDisplaysFile {
         Self {
             enabled: true,
             displays: Vec::new(),
+            outputs: Vec::new(),
+        }
+    }
+}
+
+/// A screen connected to this device which shows one of the Android Auto displays.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrmOutputProfile {
+    /// Stable output name, e.g. hdmi-1 or dsi-1.
+    pub id: String,
+    pub enabled: bool,
+    /// DRM card node, normally /dev/dri/card0.
+    pub device: PathBuf,
+    /// Explicit connector name, e.g. HDMI-A-1 or DSI-1.
+    pub connector: String,
+    /// Injected display profile id or main/cluster/aux.
+    pub display: String,
+    pub rotation: u16,
+    pub scaling: bool,
+    pub crop_enabled: bool,
+    pub crop_mode: String,
+    pub crop_x: u32,
+    pub crop_y: u32,
+    pub crop_w: u32,
+    pub crop_h: u32,
+}
+
+impl Default for DrmOutputProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: false,
+            device: PathBuf::from("/dev/dri/card0"),
+            connector: String::new(),
+            display: String::from("main"),
+            rotation: 0,
+            scaling: true,
+            crop_enabled: false,
+            crop_mode: String::from("percent"),
+            crop_x: 0,
+            crop_y: 0,
+            crop_w: 0,
+            crop_h: 0,
         }
     }
 }
@@ -282,6 +332,7 @@ pub struct InjectDisplaysResponse {
     pub display_id_mode: &'static str,
     pub file: String,
     pub displays: Vec<InjectDisplayProfile>,
+    pub outputs: Vec<DrmOutputProfile>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -448,6 +499,7 @@ pub fn response_for(path: &Path, file: InjectDisplaysFile) -> InjectDisplaysResp
         display_id_mode: "auto_max_plus_one",
         file: path.display().to_string(),
         displays: file.displays,
+        outputs: file.outputs,
     }
 }
 
@@ -531,4 +583,92 @@ pub async fn delete_display(path: PathBuf, id: &str) -> Result<Option<InjectDisp
 
     write_inject_displays_file(&path, &file).await?;
     Ok(Some(response_for(&path, file)))
+}
+
+impl DrmOutputProfile {
+    /// The `hdmi_output_*` options as an output.
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            id: "hdmi".to_string(),
+            enabled: cfg.hdmi_output_enabled,
+            device: cfg.hdmi_output_device.clone(),
+            display: cfg.hdmi_output_display.clone(),
+            rotation: cfg.hdmi_output_rotation,
+            scaling: cfg.hdmi_output_scaling,
+            crop_enabled: cfg.hdmi_output_crop_enabled,
+            crop_mode: cfg.hdmi_output_crop_mode.clone(),
+            crop_x: cfg.hdmi_output_crop_x,
+            crop_y: cfg.hdmi_output_crop_y,
+            crop_w: cfg.hdmi_output_crop_w,
+            crop_h: cfg.hdmi_output_crop_h,
+            ..Self::default()
+        }
+    }
+
+    /// `margins` are the width and height margins of the shown display.
+    pub fn crop(&self, margins: (usize, usize)) -> Option<Crop> {
+        self.crop_enabled.then(|| Crop {
+            mode: CropMode::parse(&self.crop_mode),
+            x: self.crop_x as usize,
+            y: self.crop_y as usize,
+            w: self.crop_w as usize,
+            h: self.crop_h as usize,
+            width_margin: margins.0,
+            height_margin: margins.1,
+        })
+    }
+}
+
+/// Returns the enabled outputs: the `outputs` of the display injection file, or the one of the
+/// `hdmi_output_*` options if there are none.
+pub fn drm_outputs(cfg: &AppConfig) -> Vec<DrmOutputProfile> {
+    let mut outputs = match read_inject_displays_file_sync(&cfg.inject_displays_file) {
+        Ok(file) => file.outputs,
+        Err(err) => {
+            warn!(
+                "DRM/KMS outputs: failed to read {}: {:#}",
+                cfg.inject_displays_file.display(),
+                err
+            );
+            Vec::new()
+        }
+    };
+    if outputs.is_empty() {
+        outputs.push(DrmOutputProfile::from_config(cfg));
+    }
+    outputs.retain(|output| output.enabled);
+    outputs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drm_outputs_replace_the_hdmi_options() {
+        let path =
+            std::env::temp_dir().join(format!("aa-proxy-outputs-{}.toml", std::process::id()));
+        let mut cfg = AppConfig::default();
+        cfg.inject_displays_file = path.clone();
+        assert!(drm_outputs(&cfg).is_empty());
+
+        cfg.hdmi_output_enabled = true;
+        cfg.hdmi_output_rotation = 90;
+        let outputs = drm_outputs(&cfg);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!((outputs[0].rotation, outputs[0].scaling), (90, true));
+        assert_eq!(outputs[0].crop((0, 0)), None);
+
+        std::fs::write(
+            &path,
+            "[[outputs]]\nid = \"dsi-1\"\nenabled = true\nconnector = \"DSI-1\"\n\
+             [[outputs]]\nid = \"off\"\n",
+        )
+        .unwrap();
+        let outputs = drm_outputs(&cfg);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].connector, "DSI-1");
+        assert_eq!((outputs[0].rotation, outputs[0].scaling), (0, true));
+    }
 }

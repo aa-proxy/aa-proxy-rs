@@ -1,8 +1,8 @@
 //! Direct DRM/KMS output for decoded Android Auto video frames.
 //!
-//! This is intentionally a small legacy-KMS path: it uses one connected connector,
+//! This is intentionally a small legacy-KMS path: each output uses one connected connector,
 //! one CRTC and two dumb XRGB8888 framebuffers. It needs no X11/Wayland and the devices are open
-//! only during a session with the output enabled.
+//! only during a session with an output enabled.
 
 use rusty_h264::YuvFrame;
 use simplelog::*;
@@ -11,7 +11,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 
 // module name for logging engine
 const NAME: &str = "<i><bright-black> drm-output: </>";
@@ -19,7 +19,7 @@ const NAME: &str = "<i><bright-black> drm-output: </>";
 /// A page flip completes at the next vertical blank, so a missing event means a lost flip.
 const FLIP_TIMEOUT_MS: libc::c_int = 500;
 
-/// Tells the events of different flips apart.
+/// Tells the events of different flips apart, also between the outputs sharing a card.
 static FLIP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 const DRM_MODE_CONNECTED: u32 = 1;
@@ -339,11 +339,13 @@ impl FlipErrors {
 
 #[derive(Debug)]
 struct DrmDevice {
-    file: File,
+    /// Shared by all outputs of a card: only one open file can be the DRM master.
+    file: Arc<File>,
     front: ScanoutBuffer,
     back: ScanoutBuffer,
     previous_crtc: SavedCrtc,
     active_front: bool,
+    connector_id: u32,
     crtc_id: u32,
     width: usize,
     height: usize,
@@ -509,8 +511,15 @@ unsafe impl Send for DrmDevice {}
 unsafe impl Sync for DrmDevice {}
 
 impl DrmDevice {
-    fn open(file: File, config: &OutputConfig, rotation: u16) -> std::io::Result<Self> {
+    /// `used` lists the (connector, CRTC) pairs taken by other outputs of the same card.
+    fn open(
+        file: Arc<File>,
+        used: &[(u32, u32)],
+        config: &OutputConfig,
+        rotation: u16,
+    ) -> std::io::Result<Self> {
         let fd = file.as_raw_fd();
+        let connector_name = config.connector.trim();
 
         let mut res = CardResources::default();
         ioctl_fd(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res)
@@ -527,7 +536,7 @@ impl DrmDevice {
             .map_err(|err| drm_error("GETRESOURCES(data)", err))?;
         let mut selected = None;
         for connector_id in connectors.iter().copied() {
-            if connector_id == 0 {
+            if connector_id == 0 || used.iter().any(|(id, _)| *id == connector_id) {
                 continue;
             }
             let mut conn = Connector {
@@ -541,6 +550,12 @@ impl DrmDevice {
                 return Err(drm_error(&format!("GETCONNECTOR(id={connector_id})"), err));
             }
             if conn.connection != DRM_MODE_CONNECTED || conn.count_modes == 0 {
+                continue;
+            }
+            if !connector_name.is_empty()
+                && !drm_connector_name(conn.connector_type, conn.connector_type_id)
+                    .eq_ignore_ascii_case(connector_name)
+            {
                 continue;
             }
             let mut modes = vec![ModeInfo::default(); conn.count_modes as usize];
@@ -581,16 +596,20 @@ impl DrmDevice {
                     routes.push((current, enc.possible_crtcs));
                 }
             }
-            let Some(crtc_id) = pick_crtc(&routes, &crtcs) else {
+            let Some(crtc_id) = pick_crtc(&routes, &crtcs, used) else {
                 continue;
             };
             selected = Some((connector_id, crtc_id, mode));
             break;
         }
         let (connector_id, crtc_id, mode) = selected.ok_or_else(|| {
+            let detail = match connector_name {
+                "" => String::new(),
+                name => format!(" named {name}"),
+            };
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "no connected DRM connector with a usable CRTC",
+                format!("no connected DRM connector{detail} with a free CRTC"),
             )
         })?;
         let width = mode.hdisplay as usize;
@@ -627,6 +646,7 @@ impl DrmDevice {
             back,
             previous_crtc,
             active_front: true,
+            connector_id,
             crtc_id,
             width,
             height,
@@ -860,20 +880,21 @@ impl Drop for DrmDevice {
     }
 }
 
-/// Selects the CRTC of a connector. `routes` holds the current CRTC (0 if none) and the mask of
-/// possible CRTCs of each encoder.
-fn pick_crtc(routes: &[(u32, u32)], crtcs: &[u32]) -> Option<u32> {
+/// Selects a CRTC not used by another output. `routes` holds the current CRTC (0 if none) and
+/// the mask of possible CRTCs of each encoder.
+fn pick_crtc(routes: &[(u32, u32)], crtcs: &[u32], used: &[(u32, u32)]) -> Option<u32> {
+    let free = |id: u32| id != 0 && !used.iter().any(|(_, crtc)| *crtc == id);
     routes
         .iter()
         .map(|(current, _)| *current)
-        .find(|id| *id != 0)
+        .find(|id| free(*id))
         .or_else(|| {
             routes.iter().find_map(|(_, possible)| {
                 crtcs
                     .iter()
                     .take(32)
                     .enumerate()
-                    .find_map(|(idx, id)| (possible & (1 << idx) != 0 && *id != 0).then_some(*id))
+                    .find_map(|(idx, id)| (possible & (1 << idx) != 0 && free(*id)).then_some(*id))
             })
         })
 }
@@ -884,6 +905,34 @@ fn open_card(path: &Path) -> std::io::Result<File> {
         .write(true)
         .custom_flags(libc::O_CLOEXEC)
         .open(path)
+}
+
+/// Builds the connector name used by the kernel, as listed in `/sys/class/drm`.
+fn drm_connector_name(connector_type: u32, connector_type_id: u32) -> String {
+    let prefix = match connector_type {
+        1 => "VGA",
+        2 => "DVI-I",
+        3 => "DVI-D",
+        4 => "DVI-A",
+        5 => "Composite",
+        6 => "SVIDEO",
+        7 => "LVDS",
+        8 => "Component",
+        9 => "DIN",
+        10 => "DP",
+        11 => "HDMI-A",
+        12 => "HDMI-B",
+        13 => "TV",
+        14 => "eDP",
+        15 => "Virtual",
+        16 => "DSI",
+        17 => "DPI",
+        18 => "Writeback",
+        19 => "SPI",
+        20 => "USB",
+        _ => "Unknown",
+    };
+    format!("{prefix}-{connector_type_id}")
 }
 
 #[derive(Debug)]
@@ -928,12 +977,16 @@ fn ioctl_fd<T>(fd: RawFd, request: libc::c_ulong, data: &mut T) -> std::io::Resu
     }
 }
 
-static OUTPUT: Mutex<Option<ConfiguredOutput>> = Mutex::new(None);
+static DEVICES: LazyLock<Mutex<Vec<ConfiguredOutput>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 #[derive(Debug, Clone)]
 pub struct OutputConfig {
+    /// Name used in the logs.
+    pub id: String,
     /// DRM card node.
     pub path: PathBuf,
+    /// Connector name, e.g. `HDMI-A-1`; the first connected one if empty.
+    pub connector: String,
     /// Video channel to show.
     pub channel: u8,
     /// Clockwise, in degrees.
@@ -942,62 +995,91 @@ pub struct OutputConfig {
     pub crop: Option<Crop>,
 }
 
-/// Replaces the active output. Returns `false` if it does not work.
-pub fn configure(config: OutputConfig) -> bool {
-    let Ok(mut output) = OUTPUT.lock() else {
-        return false;
+/// Replaces the active outputs. Returns the screen size of each one, `None` if it does not work.
+pub fn configure(configs: Vec<OutputConfig>) -> Vec<Option<(usize, usize)>> {
+    let Ok(mut devices) = DEVICES.lock() else {
+        return vec![None; configs.len()];
     };
-    // Close the previous one first: a card has only one master.
-    *output = None;
-    let rotation = match config.rotation {
-        0 | 90 | 180 | 270 => config.rotation,
-        invalid => {
-            warn!("{} unsupported rotation {}; using 0 degrees", NAME, invalid);
-            0
-        }
-    };
-    match open_card(&config.path).and_then(|file| DrmDevice::open(file, &config, rotation)) {
-        Ok(device) => {
-            info!(
-                "{} <green>output enabled</>: {}x{} rotation={} scaling={} crop={} on {}",
-                NAME,
-                device.width,
-                device.height,
-                device.rotation,
-                device.scaling,
-                device.crop.is_some(),
-                config.path.display()
-            );
-            *output = Some(ConfiguredOutput {
-                channel: config.channel,
-                device,
-            });
-            true
-        }
-        Err(err) => {
-            warn!(
-                "{} failed to initialize {}: {}; output disabled for this session",
-                NAME,
-                config.path.display(),
-                err
-            );
-            false
+    devices.clear();
+    let mut sizes = Vec::with_capacity(configs.len());
+    let mut cards: Vec<(PathBuf, Arc<File>)> = Vec::new();
+    for config in configs {
+        let rotation = match config.rotation {
+            0 | 90 | 180 | 270 => config.rotation,
+            invalid => {
+                warn!(
+                    "{} output {} has unsupported rotation {}; using 0 degrees",
+                    NAME, config.id, invalid
+                );
+                0
+            }
+        };
+        // Different paths may lead to the same card, e.g. /dev/dri/by-path links.
+        let card_path = std::fs::canonicalize(&config.path).unwrap_or(config.path.clone());
+        let card = match cards.iter().find(|(path, _)| *path == card_path) {
+            Some((_, file)) => Ok(file.clone()),
+            None => open_card(&card_path).map(|file| {
+                let file = Arc::new(file);
+                cards.push((card_path, file.clone()));
+                file
+            }),
+        };
+        let device = card.and_then(|file| {
+            let used: Vec<(u32, u32)> = devices
+                .iter()
+                .filter(|output| Arc::ptr_eq(&output.device.file, &file))
+                .map(|output| (output.device.connector_id, output.device.crtc_id))
+                .collect();
+            DrmDevice::open(file, &used, &config, rotation)
+        });
+        match device {
+            Ok(device) => {
+                info!(
+                    "{} <green>output {}</>: {}x{} rotation={} scaling={} crop={} on {}",
+                    NAME,
+                    config.id,
+                    device.width,
+                    device.height,
+                    device.rotation,
+                    device.scaling,
+                    device.crop.is_some(),
+                    config.path.display()
+                );
+                sizes.push(Some((device.width, device.height)));
+                devices.push(ConfiguredOutput {
+                    channel: config.channel,
+                    device,
+                });
+            }
+            Err(err) => {
+                sizes.push(None);
+                warn!(
+                    "{} failed to initialize output {} on {}: {}; output disabled for this session",
+                    NAME,
+                    config.id,
+                    config.path.display(),
+                    err
+                );
+            }
         }
     }
+    sizes
 }
 
-/// Closes the output and gives the screen back to the console.
+/// Closes all outputs and gives the screens back to the console.
 pub fn disable() {
-    if let Ok(mut output) = OUTPUT.lock() {
-        *output = None;
+    if let Ok(mut devices) = DEVICES.lock() {
+        devices.clear();
     }
 }
 
-/// Shows a decoded frame if the output uses `channel`. Blocks until the frame is on the screen.
+/// Shows a decoded frame on the outputs of `channel`. Blocks until the frame is on the screen.
 pub fn submit_frame(channel: u8, frame: &YuvFrame) {
-    if let Ok(mut output) = OUTPUT.lock() {
-        if let Some(output) = output.as_mut().filter(|output| output.channel == channel) {
-            output.device.write_frame(frame);
+    if let Ok(mut devices) = DEVICES.lock() {
+        for output in devices.iter_mut() {
+            if output.channel == channel {
+                output.device.write_frame(frame);
+            }
         }
     }
 }
@@ -1027,12 +1109,16 @@ mod tests {
     }
 
     #[test]
-    fn active_connector_keeps_its_crtc() {
+    fn outputs_of_one_card_get_different_crtcs() {
         let crtcs = [10, 11, 12];
-        assert_eq!(pick_crtc(&[(11, 0b111)], &crtcs), Some(11));
-        // an inactive connector gets the first possible one
-        assert_eq!(pick_crtc(&[(0, 0b110)], &crtcs), Some(11));
-        assert_eq!(pick_crtc(&[], &crtcs), None);
+        // the CRTC already driving the connector is kept
+        assert_eq!(pick_crtc(&[(11, 0b111)], &crtcs, &[]), Some(11));
+        // unless another output has taken it
+        assert_eq!(pick_crtc(&[(11, 0b111)], &crtcs, &[(1, 11)]), Some(10));
+        // an inactive connector gets the first possible free one
+        assert_eq!(pick_crtc(&[(0, 0b110)], &crtcs, &[(1, 11)]), Some(12));
+        assert_eq!(pick_crtc(&[(0, 0b010)], &crtcs, &[(1, 11)]), None);
+        assert_eq!(pick_crtc(&[], &crtcs, &[]), None);
     }
 
     #[test]
@@ -1073,6 +1159,13 @@ mod tests {
         let c = 235 - 16;
         assert_eq!(((298 * c + 128) >> 8).clamp(0, 255), 255);
         assert_eq!(((298 * 0 + 128) >> 8).clamp(0, 255), 0);
+    }
+
+    #[test]
+    fn connector_names_match_the_kernel() {
+        assert_eq!(drm_connector_name(11, 2), "HDMI-A-2");
+        assert_eq!(drm_connector_name(16, 1), "DSI-1");
+        assert_eq!(drm_connector_name(10, 1), "DP-1");
     }
 
     fn rect(left: usize, top: usize, width: usize, height: usize) -> Rect {

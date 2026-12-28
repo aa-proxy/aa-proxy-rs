@@ -1687,42 +1687,51 @@ fn output_channel<'a>(
         .map(|(_, ch, config)| (ch, config))
 }
 
-/// Starts the HDMI output as another consumer of the decoded video. Must be called after
+/// Starts the DRM/KMS outputs as another consumer of the decoded video. Must be called after
 /// [`register_video_channels_from_sdr`]. The head unit still gets the original H.264 stream of a
 /// channel without the overlay.
-pub fn register_hdmi_output_from_sdr(
+pub fn register_drm_outputs_from_sdr(
     sdr: &ServiceDiscoveryResponse,
     cfg: &crate::config::AppConfig,
     injected_display_ids: &HashMap<u8, String>,
 ) {
     use crate::config::OverlayHwAccel;
 
-    if !cfg.hdmi_output_enabled {
-        return;
-    }
-    let selector = &cfg.hdmi_output_display;
-    let Some((channel, video)) = output_channel(sdr, selector, injected_display_ids) else {
-        warn!("overlay: no video channel for the HDMI output of display {selector:?}");
-        return;
-    };
-    let crop = cfg
-        .hdmi_output_crop_enabled
-        .then(|| crate::drm_output::Crop {
-            mode: crate::drm_output::CropMode::parse(&cfg.hdmi_output_crop_mode),
-            x: cfg.hdmi_output_crop_x as usize,
-            y: cfg.hdmi_output_crop_y as usize,
-            w: cfg.hdmi_output_crop_w as usize,
-            h: cfg.hdmi_output_crop_h as usize,
-            width_margin: video.map_or(0, |video| video.width_margin() as usize),
-            height_margin: video.map_or(0, |video| video.height_margin() as usize),
+    let mut channels = Vec::new();
+    let mut configs = Vec::new();
+    for profile in crate::inject_displays::drm_outputs(cfg) {
+        let Some((channel, video)) = output_channel(sdr, &profile.display, injected_display_ids)
+        else {
+            warn!(
+                "overlay: DRM/KMS output {} has no video channel for display {:?}",
+                profile.id, profile.display
+            );
+            continue;
+        };
+        let margins = video.map_or((0, 0), |video| {
+            (
+                video.width_margin() as usize,
+                video.height_margin() as usize,
+            )
         });
-    if !crate::drm_output::configure(crate::drm_output::OutputConfig {
-        path: cfg.hdmi_output_device.clone(),
-        channel,
-        rotation: cfg.hdmi_output_rotation,
-        scaling: cfg.hdmi_output_scaling,
-        crop,
-    }) {
+        configs.push(crate::drm_output::OutputConfig {
+            crop: profile.crop(margins),
+            id: profile.id,
+            path: profile.device,
+            connector: profile.connector,
+            channel,
+            rotation: profile.rotation,
+            scaling: profile.scaling,
+        });
+        channels.push(channel);
+    }
+    let screen_sizes = crate::drm_output::configure(configs);
+    let channels: Vec<u8> = channels
+        .into_iter()
+        .zip(screen_sizes)
+        .filter_map(|(channel, screen_size)| screen_size.map(|_| channel))
+        .collect();
+    if channels.is_empty() {
         return;
     }
 
@@ -1746,8 +1755,11 @@ pub fn register_hdmi_output_from_sdr(
     let (Ok(mut gates), Ok(mut decoders)) = (CHANNEL_GATES.lock(), VIDEO_DECODERS.lock()) else {
         return;
     };
-    // Already decoded for the overlay?
-    if !decoders.contains_key(&channel) {
+    for channel in channels {
+        // Already decoded for the overlay or another output?
+        if decoders.contains_key(&channel) {
+            continue;
+        }
         gates.insert(
             channel,
             ChannelGateState {

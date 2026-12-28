@@ -4167,7 +4167,7 @@ pub async fn pkt_modify_hook(
                 &cfg.overlay_v4l2_encoder,
                 &ctx.injected_media_profile_ids,
             );
-            crate::overlay::register_hdmi_output_from_sdr(
+            crate::overlay::register_drm_outputs_from_sdr(
                 &msg,
                 cfg,
                 &ctx.injected_media_profile_ids,
