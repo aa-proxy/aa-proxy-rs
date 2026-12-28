@@ -217,6 +217,11 @@ pub struct DrmOutputProfile {
     pub crop_y: u32,
     pub crop_w: u32,
     pub crop_h: u32,
+    /// Send the touches of this evdev touchscreen to the injected display.
+    pub touch_enabled: bool,
+    pub touch_device: PathBuf,
+    /// Clockwise rotation which turns the touchscreen coordinates into those of the video.
+    pub touch_rotation: u16,
 }
 
 impl Default for DrmOutputProfile {
@@ -235,6 +240,9 @@ impl Default for DrmOutputProfile {
             crop_y: 0,
             crop_w: 0,
             crop_h: 0,
+            touch_enabled: false,
+            touch_device: PathBuf::new(),
+            touch_rotation: 0,
         }
     }
 }
@@ -669,6 +677,6 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].connector, "DSI-1");
-        assert_eq!((outputs[0].rotation, outputs[0].scaling), (0, true));
+        assert_eq!((outputs[0].rotation, outputs[0].touch_rotation), (0, 0));
     }
 }

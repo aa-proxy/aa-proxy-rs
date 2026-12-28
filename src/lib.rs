@@ -56,6 +56,7 @@ pub mod ssl;
 #[cfg(feature = "openssl-backend")]
 pub mod ssl_openssl;
 pub mod ssl_rustls;
+pub mod touch;
 pub mod usb_functionfs;
 pub mod usb_stream;
 pub mod v4l2_m2m;

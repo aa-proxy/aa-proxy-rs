@@ -9,8 +9,9 @@
 
 use crate::config::DEFAULT_OVERLAY_TEXT_PATH;
 use crate::mitm::protos::{
-    DisplayType, MediaCodecType, MediaMessageId, ServiceDiscoveryResponse, VideoConfiguration,
-    VideoFocusMode, VideoFocusNotification, VideoFrameRateType,
+    DisplayType, MediaCodecType, MediaMessageId, ServiceDiscoveryResponse,
+    VideoCodecResolutionType, VideoConfiguration, VideoFocusMode, VideoFocusNotification,
+    VideoFrameRateType,
 };
 use crate::packet_fragment::{
     fragment_plain_payload, openauto_continuation_fragment_payload_bytes,
@@ -1651,6 +1652,18 @@ pub fn register_video_channels_from_sdr(
     }
 }
 
+/// A DRM/KMS output working in this session.
+#[derive(Debug, Clone)]
+pub struct ActiveOutput {
+    pub profile: crate::inject_displays::DrmOutputProfile,
+    /// Video channel of the display it shows.
+    pub channel: u8,
+    pub video_size: (usize, usize),
+    /// Width and height margins of the display.
+    pub margins: (usize, usize),
+    pub screen_size: (usize, usize),
+}
+
 /// Does `selector` (`main`, `cluster`, `aux` or an injected display id) mean this display?
 fn output_display_matches(
     selector: &str,
@@ -1689,15 +1702,15 @@ fn output_channel<'a>(
 
 /// Starts the DRM/KMS outputs as another consumer of the decoded video. Must be called after
 /// [`register_video_channels_from_sdr`]. The head unit still gets the original H.264 stream of a
-/// channel without the overlay.
+/// channel without the overlay. Returns the outputs that work.
 pub fn register_drm_outputs_from_sdr(
     sdr: &ServiceDiscoveryResponse,
     cfg: &crate::config::AppConfig,
     injected_display_ids: &HashMap<u8, String>,
-) {
+) -> Vec<ActiveOutput> {
     use crate::config::OverlayHwAccel;
 
-    let mut channels = Vec::new();
+    let mut outputs = Vec::new();
     let mut configs = Vec::new();
     for profile in crate::inject_displays::drm_outputs(cfg) {
         let Some((channel, video)) = output_channel(sdr, &profile.display, injected_display_ids)
@@ -1714,25 +1727,41 @@ pub fn register_drm_outputs_from_sdr(
                 video.height_margin() as usize,
             )
         });
+        let (width, height) = crate::inject_displays::video_resolution_dimensions(
+            video.map_or(VideoCodecResolutionType::VIDEO_800x480, |video| {
+                video.codec_resolution()
+            }),
+        );
         configs.push(crate::drm_output::OutputConfig {
-            crop: profile.crop(margins),
-            id: profile.id,
-            path: profile.device,
-            connector: profile.connector,
+            id: profile.id.clone(),
+            path: profile.device.clone(),
+            connector: profile.connector.clone(),
             channel,
             rotation: profile.rotation,
             scaling: profile.scaling,
+            crop: profile.crop(margins),
         });
-        channels.push(channel);
+        outputs.push(ActiveOutput {
+            profile,
+            channel,
+            video_size: (width as usize, height as usize),
+            margins,
+            screen_size: (0, 0),
+        });
     }
     let screen_sizes = crate::drm_output::configure(configs);
-    let channels: Vec<u8> = channels
+    let outputs: Vec<ActiveOutput> = outputs
         .into_iter()
         .zip(screen_sizes)
-        .filter_map(|(channel, screen_size)| screen_size.map(|_| channel))
+        .filter_map(|(output, screen_size)| {
+            Some(ActiveOutput {
+                screen_size: screen_size?,
+                ..output
+            })
+        })
         .collect();
-    if channels.is_empty() {
-        return;
+    if outputs.is_empty() {
+        return outputs;
     }
 
     if !SESSION_ENABLED.load(Ordering::Acquire) {
@@ -1753,9 +1782,9 @@ pub fn register_drm_outputs_from_sdr(
         }
     }
     let (Ok(mut gates), Ok(mut decoders)) = (CHANNEL_GATES.lock(), VIDEO_DECODERS.lock()) else {
-        return;
+        return Vec::new();
     };
-    for channel in channels {
+    for channel in outputs.iter().map(|output| output.channel) {
         // Already decoded for the overlay or another output?
         if decoders.contains_key(&channel) {
             continue;
@@ -1770,6 +1799,7 @@ pub fn register_drm_outputs_from_sdr(
         decoders.insert(channel, ChannelDecoderState::new(channel));
     }
     SESSION_ENABLED.store(true, Ordering::Release);
+    outputs
 }
 
 /// Returns `true` if `channel` is a registered H.264 video channel.

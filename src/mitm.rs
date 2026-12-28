@@ -175,6 +175,8 @@ pub struct ModifyContext {
     pub(crate) ev_tx: Sender<EvTaskCommand>,
     pub(crate) input_channel: Option<u8>,
     pub(crate) hu_tx: Option<Sender<Packet>>,
+    /// Clock of the touches from our own touchscreens; `None` if there are none.
+    pub(crate) touch_clock: Option<Arc<crate::touch::TouchClock>>,
     pub(crate) hu_input_state: HuInputState,
     /// Shared offset→sink map. TCP listeners are created lazily from the rewritten SDR,
     /// so audio/video port count follows the actual media sink services instead of a fixed pool.
@@ -2449,6 +2451,18 @@ fn location_to_json(loc: &protos::LocationData) -> serde_json::Value {
     })
 }
 
+/// Returns the timestamp of an input report of the car.
+fn hu_input_report_timestamp(pkt: &Packet, input_channel: Option<u8>) -> Option<u64> {
+    let message_id = (INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes();
+    if Some(pkt.channel) != input_channel || !pkt.payload.starts_with(&message_id) {
+        return None;
+    }
+    InputReport::parse_from_bytes(&pkt.payload[2..])
+        .ok()
+        .map(|report| report.timestamp())
+        .filter(|timestamp| *timestamp != 0)
+}
+
 fn is_injected_input_binding_request(pkt: &Packet, input_channels: &HashSet<u8>) -> bool {
     pkt.payload.len() >= 2
         && input_channels.contains(&pkt.channel)
@@ -2502,6 +2516,14 @@ pub async fn pkt_modify_hook(
     // if for some reason we have too small packet, bail out
     if pkt.payload.len() < 2 {
         return Ok(PacketAction::Forward);
+    }
+
+    if proxy_type == ProxyType::HeadUnit && flow == PacketFlow::FromEndpoint {
+        if let Some(clock) = &ctx.touch_clock {
+            if let Some(timestamp) = hu_input_report_timestamp(pkt, ctx.input_channel) {
+                clock.observe(timestamp);
+            }
+        }
     }
 
     // Remember the real HU's own video focus (HU -> phone) so the media tap keyframe
@@ -4097,7 +4119,7 @@ pub async fn pkt_modify_hook(
             let injected_displays = add_display_services(&mut msg, cfg);
             if !injected_displays.is_empty() {
                 let mut added_service_count = 0usize;
-                for injected in injected_displays {
+                for injected in &injected_displays {
                     ctx.injected_service_ids.insert(injected.media_service_id);
                     ctx.injected_channels
                         .insert(injected.media_service_id as u8);
@@ -4167,11 +4189,28 @@ pub async fn pkt_modify_hook(
                 &cfg.overlay_v4l2_encoder,
                 &ctx.injected_media_profile_ids,
             );
-            crate::overlay::register_drm_outputs_from_sdr(
+            let outputs = crate::overlay::register_drm_outputs_from_sdr(
                 &msg,
                 cfg,
                 &ctx.injected_media_profile_ids,
             );
+            // Only once, even if the car repeats its service discovery response.
+            if ctx.touch_clock.is_none() && outputs.iter().any(|o| o.profile.touch_enabled) {
+                if let Some(tx) = &ctx.hu_tx {
+                    let clock = Arc::new(crate::touch::TouchClock::default());
+                    let input_channels = injected_displays
+                        .iter()
+                        .filter_map(|display| {
+                            Some((
+                                display.media_service_id as u8,
+                                display.input_service_id? as u8,
+                            ))
+                        })
+                        .collect();
+                    crate::touch::spawn_for_session(&outputs, &input_channels, tx, &clock);
+                    ctx.touch_clock = Some(clock);
+                }
+            }
 
             // Populate media tap channels from the final rewritten SDR. Ports are opened
             // lazily and only for the media sinks actually present in this SDR.
@@ -5275,6 +5314,7 @@ pub async fn proxy<D: IoDeviceTrait>(
         audio_channels: vec![],
         ev_tx,
         hu_tx,
+        touch_clock: None,
         hu_input_state: HuInputState::default(),
         media_sinks,
         shared_media_channels,
@@ -5920,6 +5960,7 @@ mod tests {
             ev_tx,
             input_channel: None,
             hu_tx: None,
+            touch_clock: None,
             hu_input_state: HuInputState::default(),
             media_sinks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             shared_media_channels: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -5962,6 +6003,27 @@ mod tests {
             final_length,
             payload: payload.to_vec(),
         }
+    }
+
+    #[test]
+    fn captures_hu_input_report_timestamp_only_on_main_input_channel() {
+        let mut report = InputReport::new();
+        report.set_timestamp(1_798_442_727_386_567_000);
+        let mut payload = report.write_to_bytes().expect("InputReport");
+        payload.splice(
+            0..0,
+            [
+                (INPUT_MESSAGE_INPUT_REPORT as u16 >> 8) as u8,
+                INPUT_MESSAGE_INPUT_REPORT as u16 as u8,
+            ],
+        );
+        let pkt = test_packet(0x03, FRAME_TYPE_FIRST | FRAME_TYPE_LAST, None, &payload);
+
+        assert_eq!(
+            hu_input_report_timestamp(&pkt, Some(0x03)),
+            Some(1_798_442_727_386_567_000)
+        );
+        assert_eq!(hu_input_report_timestamp(&pkt, Some(0x0b)), None);
     }
 
     #[test]

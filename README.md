@@ -346,7 +346,17 @@ enabled = true
 device = "/dev/dri/card0"
 connector = "DSI-1"
 display = "auxiliary-1"
+touch_enabled = true     # default: false
+touch_device = "/dev/input/event2"
+touch_rotation = 0       # clockwise: 0, 90, 180 or 270 degrees
 ```
+
+With `touch_enabled` the touches of the given evdev touchscreen are sent to the display shown on that
+output. It has to be an injected display with both `input_source` and `input_touchscreen` enabled.
+`touch_rotation` turns the coordinates of the touchscreen into the orientation of the video. It does
+not follow `rotation`, because some touchscreens rotate their coordinates themselves. The crop and
+scaling of the output are taken into account. Only one finger is supported. Android Auto decides what
+a touch does: Google Maps on an auxiliary display, for example, ignores map gestures.
 
 #### Tuning the V4L2 hardware encoder
 The defaults are the safest choice for car head units. If the picture gets blurry in motion (e.g. a scrolling map), you can experiment with these keys:
