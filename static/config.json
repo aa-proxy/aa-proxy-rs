@@ -784,7 +784,7 @@
           "values": {
             "hdmi_output_enabled": {
               "typ": "boolean",
-              "description": "Show the Android Auto video on a screen connected to the Raspberry Pi. No X11/Wayland desktop is needed and the head unit still gets the original video. Disabled by default."
+              "description": "Show the Android Auto video on a screen connected to the Raspberry Pi. No X11/Wayland desktop is needed and the head unit still gets the original video. Disabled by default. On Raspberry Pi images this also switches HDMI on or off in `config.txt` on the boot partition: reboot the device after changing this option."
             },
             "hdmi_output_device": {
               "typ": "string",

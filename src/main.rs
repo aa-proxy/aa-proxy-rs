@@ -1,5 +1,6 @@
 use aa_proxy_rs::battery_runtime::BatteryRuntime;
 use aa_proxy_rs::bluetooth;
+use aa_proxy_rs::boot_config;
 use aa_proxy_rs::bt_sco::{self, BtScoOptions};
 use aa_proxy_rs::bt_sco_echo::BtScoEchoSettings;
 use aa_proxy_rs::button::button_handler;
@@ -1761,6 +1762,10 @@ fn main() -> Result<()> {
         );
     }
     debug!("{} ⚙️ startup configuration: {:#?}", NAME, config);
+
+    // The option may have been changed outside of the web interface (restored
+    // backup, factory reset, edited file): bring config.txt in line with it.
+    boot_config::sync_hdmi_blocking(config.hdmi_output_enabled);
 
     if let Some(ref wired) = config.wired {
         info!(

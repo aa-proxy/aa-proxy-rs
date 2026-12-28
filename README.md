@@ -302,8 +302,14 @@ hdmi_output_display = "main" # main, cluster, aux or the id of an injected displ
 overlay_hw_accel = "auto"    # recommended: the default is the software H.264 decoder
 ```
 
-HDMI has to be enabled in the system (the `vc4-kms-v3d` overlay in `config.txt`). The options apply
-after the next Android Auto reconnect.
+`hdmi_output_enabled` is the only switch you need, no matter if you change it in the web interface,
+in the companion app or in `config.toml`. HDMI itself is off in the Raspberry Pi images, so
+aa-proxy-rs also adds the `vc4-kms-v3d` overlay to `/uboot/config.txt` (or removes it) and you have
+to **reboot the device** to apply the change; the web interface tells you when it is needed. Only the
+lines between `# BEGIN aa-proxy hdmi` and `# END aa-proxy hdmi` are managed. If you load the
+overlay yourself elsewhere in the file, aa-proxy-rs leaves it alone. This needs a system image with
+the HDMI driver; updating an older one is enough, the SD card does not have to be flashed again.
+The other HDMI options apply after the next Android Auto reconnect.
 
 If no screen is connected, the error is logged and Android Auto works as usual. The image is scaled to
 the whole screen.

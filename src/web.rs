@@ -186,6 +186,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/", get(index))
         .route("/config", get(get_config).post(set_config))
         .route("/config-entry", post(update_config_entry))
+        .route("/hdmi-status", get(hdmi_status_handler))
         .route("/config-data", get(get_config_data))
         .route("/config-data-tree", get(get_config_data_tree))
         .route(
@@ -2711,13 +2712,17 @@ async fn update_config_entry(
             .into_response();
     }
 
-    match AppConfig::load(config_path) {
+    // The boxed error is not Send and must not live across the await below
+    match AppConfig::load(config_path).map_err(|e| e.to_string()) {
         Ok(new_cfg) => {
             crash::set_crash_handler_enabled(
                 new_cfg.crash_handler_enabled && !crate::log_buffer::ram_only(),
             );
             crash::set_crash_dir(new_cfg.crash_dir.clone());
+            let hdmi_enabled = new_cfg.hdmi_output_enabled;
             *cfg = new_cfg;
+            drop(cfg);
+            crate::boot_config::sync_hdmi(hdmi_enabled).await;
             info!(
                 "{} Config entry updated: {} = {}",
                 NAME,
@@ -2796,6 +2801,16 @@ async fn apply_wasm_config_values_from_root(
     Ok(())
 }
 
+/// Boot-level HDMI state, e.g. whether a reboot is needed to apply the option.
+/// Repeats the (idempotent) sync to report its errors too.
+async fn hdmi_status_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let enabled = state.config.read().await.hdmi_output_enabled;
+    match crate::boot_config::sync_hdmi(enabled).await {
+        Some(status) => Json(status).into_response(),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn set_config(
     State(state): State<Arc<AppState>>,
     Json(mut raw_cfg): Json<Value>,
@@ -2847,6 +2862,8 @@ async fn set_config(
         *cfg = new_cfg.clone();
         cfg.save((&state.config_file).to_path_buf());
     }
+    // Before the response: the client may request a reboot right after it.
+    crate::boot_config::sync_hdmi(new_cfg.hdmi_output_enabled).await;
 
     let mut response_json = serde_json::to_value(new_cfg).unwrap_or_else(|_| json!({}));
 

@@ -4,6 +4,7 @@ pub mod aoa;
 mod app_services;
 pub mod battery_runtime;
 pub mod bluetooth;
+pub mod boot_config;
 pub mod bt_helper;
 pub mod bt_real_hu_passthrough;
 pub mod bt_sco;
