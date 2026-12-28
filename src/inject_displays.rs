@@ -17,6 +17,20 @@ fn default_codec_resolution() -> VideoCodecResolutionType {
     VideoCodecResolutionType::VIDEO_1280x720
 }
 
+pub fn video_resolution_dimensions(resolution: VideoCodecResolutionType) -> (i32, i32) {
+    match resolution {
+        VideoCodecResolutionType::VIDEO_800x480 => (800, 480),
+        VideoCodecResolutionType::VIDEO_1280x720 => (1280, 720),
+        VideoCodecResolutionType::VIDEO_1920x1080 => (1920, 1080),
+        VideoCodecResolutionType::VIDEO_2560x1440 => (2560, 1440),
+        VideoCodecResolutionType::VIDEO_3840x2160 => (3840, 2160),
+        VideoCodecResolutionType::VIDEO_720x1280 => (720, 1280),
+        VideoCodecResolutionType::VIDEO_1080x1920 => (1080, 1920),
+        VideoCodecResolutionType::VIDEO_1440x2560 => (1440, 2560),
+        VideoCodecResolutionType::VIDEO_2160x3840 => (2160, 3840),
+    }
+}
+
 fn default_frame_rate() -> VideoFrameRateType {
     VideoFrameRateType::VIDEO_FPS_30
 }

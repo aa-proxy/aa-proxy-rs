@@ -75,8 +75,6 @@ struct DisplayProfile {
     stable_content_insets: Option<InjectDisplayInsets>,
     density: u32,
     viewing_distance: u32,
-    touch_width: i32,
-    touch_height: i32,
     input_touchscreen: bool,
     input_source: bool,
 }
@@ -120,8 +118,6 @@ fn profile_from_config(profile: &InjectDisplayProfile, display_id: u32) -> Displ
         stable_content_insets: profile.stable_content_insets.clone(),
         density: profile.density,
         viewing_distance: profile.viewing_distance,
-        touch_width: profile.touch_width,
-        touch_height: profile.touch_height,
         input_touchscreen: profile.input_touchscreen,
         input_source: profile.input_source,
     }
@@ -220,6 +216,22 @@ fn create_media_sink_service(id: i32, profile: DisplayProfile) -> Service {
     service
 }
 
+fn content_dimension(codec_dimension: i32, margin: u32) -> i32 {
+    let codec_dimension = codec_dimension.max(1) as u32;
+    codec_dimension
+        .saturating_sub(margin.min(codec_dimension.saturating_sub(1)))
+        .max(1) as i32
+}
+
+fn touchscreen_dimensions(profile: &DisplayProfile) -> (i32, i32) {
+    let (codec_width, codec_height) =
+        crate::inject_displays::video_resolution_dimensions(profile.codec_resolution);
+    (
+        content_dimension(codec_width, profile.width_margin),
+        content_dimension(codec_height, profile.height_margin),
+    )
+}
+
 fn create_input_source_service(id: i32, profile: DisplayProfile) -> Service {
     let keycodes = match profile.display_type {
         DisplayType::DISPLAY_TYPE_CLUSTER => vec![19, 20, 21, 22, 23],
@@ -233,8 +245,9 @@ fn create_input_source_service(id: i32, profile: DisplayProfile) -> Service {
     source.keycodes_supported = keycodes;
     if profile.input_touchscreen {
         let mut touchscreen = input_source_service::TouchScreen::new();
-        touchscreen.set_width(profile.touch_width);
-        touchscreen.set_height(profile.touch_height);
+        let (touch_width, touch_height) = touchscreen_dimensions(&profile);
+        touchscreen.set_width(touch_width);
+        touchscreen.set_height(touch_height);
         touchscreen.set_type(TouchScreenType::RESISTIVE);
         touchscreen.set_is_secondary(profile.display_type != DisplayType::DISPLAY_TYPE_MAIN);
         source.touchscreen.push(touchscreen);
@@ -1152,8 +1165,6 @@ mod keyframe_toggle_tests {
             stable_content_insets: None,
             density: 180,
             viewing_distance: 100,
-            touch_width: 1280,
-            touch_height: 720,
             input_touchscreen: false,
             input_source: true,
         };
@@ -1166,6 +1177,61 @@ mod keyframe_toggle_tests {
         assert_eq!(margins.right(), 330);
         assert_eq!(margins.top(), 350);
         assert_eq!(margins.bottom(), 350);
+    }
+
+    #[test]
+    fn touchscreen_config_uses_content_dimensions_after_margins() {
+        let profile = DisplayProfile {
+            inject_display_id: "aux-1".to_string(),
+            display_type: DisplayType::DISPLAY_TYPE_AUXILIARY,
+            display_id: 2,
+            codec_resolution: VideoCodecResolutionType::VIDEO_1920x1080,
+            frame_rate: VideoFrameRateType::VIDEO_FPS_30,
+            initial_content_keycode: None,
+            width_margin: 660,
+            height_margin: 700,
+            content_insets: None,
+            stable_content_insets: None,
+            density: 160,
+            viewing_distance: 300,
+            input_touchscreen: true,
+            input_source: true,
+        };
+        let service = create_input_source_service(10, profile);
+        let touchscreen = &service.input_source_service.touchscreen[0];
+        assert_eq!(touchscreen.width(), 1260);
+        assert_eq!(touchscreen.height(), 380);
+    }
+
+    #[test]
+    fn secondary_input_source_service_advertises_matched_touchscreen() {
+        let profile = DisplayProfile {
+            inject_display_id: "aux-1".to_string(),
+            display_type: DisplayType::DISPLAY_TYPE_AUXILIARY,
+            display_id: 2,
+            codec_resolution: VideoCodecResolutionType::VIDEO_1280x720,
+            frame_rate: VideoFrameRateType::VIDEO_FPS_30,
+            initial_content_keycode: Some(KeyCode::KEYCODE_NAVIGATION),
+            width_margin: 0,
+            height_margin: 0,
+            content_insets: None,
+            stable_content_insets: None,
+            density: 160,
+            viewing_distance: 300,
+            input_touchscreen: true,
+            input_source: true,
+        };
+        let service = create_input_source_service(10, profile);
+        let source = service.input_source_service.as_ref().unwrap();
+        assert_eq!(source.display_id(), 2);
+        assert_eq!(
+            source.keycodes_supported,
+            vec![3, 4, 5, 6, 84, 85, 87, 88, 126, 127, 65537, 65538, 65540]
+        );
+        assert_eq!(source.touchscreen.len(), 1);
+        assert!(source.touchscreen[0].is_secondary());
+        assert_eq!(source.touchscreen[0].width(), 1280);
+        assert_eq!(source.touchscreen[0].height(), 720);
     }
 
     #[test]

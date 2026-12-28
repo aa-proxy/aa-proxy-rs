@@ -13,12 +13,12 @@
     cluster: {id:'',name:'Cluster 1',enabled:true,display_type:CLUSTER,
       codec_resolution:'VIDEO_1920x1080',frame_rate:'VIDEO_FPS_60',initial_content_keycode:null,
       width_margin:270,height_margin:344,content_insets:null,stable_content_insets:null,
-      density:180,viewing_distance:100,touch_width:1280,touch_height:720,
+      density:180,viewing_distance:100,
       input_touchscreen:false,input_source:true},
     auxiliary: n => ({id:'',name:`Auxiliary ${n}`,enabled:true,display_type:AUX,
       codec_resolution:'VIDEO_1280x720',frame_rate:'VIDEO_FPS_30',initial_content_keycode:NAV,
       width_margin:0,height_margin:0,content_insets:null,stable_content_insets:null,
-      density:160,viewing_distance:300,touch_width:1280,touch_height:720,
+      density:160,viewing_distance:300,
       input_touchscreen:false,input_source:true})
   };
   let state = {enabled:true,displays:[],file:'',requires_reconnect:true,display_id_mode:'auto_max_plus_one'};
@@ -66,7 +66,7 @@
       `Margins: ${profile.width_margin} × ${profile.height_margin}`,
       `Content insets: ${summarize(profile.content_insets)}`,
       `Stable content insets: ${summarize(profile.stable_content_insets)}`,
-      `Touch: ${profile.input_touchscreen?'Enabled':'Disabled'} · ${profile.touch_width} × ${profile.touch_height}`,
+      `Touch: ${profile.input_touchscreen?'Enabled':'Disabled'}`,
       profile.display_type===AUX?`Initial content: ${label(profile.initial_content_keycode||NAV)} · Input source: Required`:`Input source: ${profile.input_source?'Enabled':'Disabled'}`
     ].forEach(line=>spec(details,line));
     el.append(details);
@@ -160,7 +160,6 @@
     const keep=equalInsets(active.content_insets,active.stable_content_insets);
     field('stable_same').checked=keep;$('di-stable-insets').hidden=keep;
     setField('density',active.density);setField('viewing_distance',active.viewing_distance);
-    setField('touch_width',active.touch_width);setField('touch_height',active.touch_height);
     field('input_touchscreen').checked=!!active.input_touchscreen;
     field('input_source').checked=active.display_type===AUX?true:!!active.input_source;
     field('input_source').disabled=active.display_type===AUX;
@@ -176,8 +175,8 @@
     p.codec_resolution=f.querySelector('[data-choice="codec_resolution"]').dataset.selected;
     p.frame_rate=f.querySelector('[data-choice="frame_rate"]').dataset.selected;
     p.initial_content_keycode=p.display_type===AUX?f.querySelector('[data-choice="initial_content_keycode"]').dataset.selected||NAV:null;
-    for(const key of ['width_margin','height_margin','density','viewing_distance','touch_width','touch_height']){
-      p[key]=parseNumber(field(key).value,key,({density:160,viewing_distance:300,touch_width:1280,touch_height:720})[key]||0);
+    for(const key of ['width_margin','height_margin','density','viewing_distance']){
+      p[key]=parseNumber(field(key).value,key,({density:160,viewing_distance:300})[key]||0);
     }
     p.content_insets=getInsets('content_insets');
     p.stable_content_insets=field('stable_same').checked?p.content_insets:getInsets('stable_content_insets');
