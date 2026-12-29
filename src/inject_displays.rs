@@ -424,8 +424,27 @@ fn validate_profile(profile: &InjectDisplayProfile) -> Result<()> {
     Ok(())
 }
 
+fn validate_output(output: &DrmOutputProfile) -> Result<()> {
+    if output.id.trim().is_empty() {
+        return Err(anyhow!("output id must not be empty"));
+    }
+    for (name, rotation) in [
+        ("rotation", output.rotation),
+        ("touch_rotation", output.touch_rotation),
+    ] {
+        if !matches!(rotation, 0 | 90 | 180 | 270) {
+            return Err(anyhow!("{} must be 0, 90, 180 or 270", name));
+        }
+    }
+    if !matches!(output.crop_mode.as_str(), "percent" | "pixel") {
+        return Err(anyhow!("crop_mode must be percent or pixel"));
+    }
+    Ok(())
+}
+
 fn validate_file(file: &InjectDisplaysFile) -> Result<()> {
     let mut ids = HashSet::new();
+    let mut output_ids = HashSet::new();
     let mut cluster_count = 0usize;
 
     for profile in &file.displays {
@@ -436,6 +455,13 @@ fn validate_file(file: &InjectDisplaysFile) -> Result<()> {
         }
         if profile.display_type == DisplayType::DISPLAY_TYPE_CLUSTER {
             cluster_count += 1;
+        }
+    }
+
+    for output in &file.outputs {
+        validate_output(output).with_context(|| format!("invalid output '{}'", output.id))?;
+        if !output_ids.insert(normalize_id(&output.id)) {
+            return Err(anyhow!("duplicate output id: {}", output.id));
         }
     }
 
@@ -593,6 +619,81 @@ pub async fn delete_display(path: PathBuf, id: &str) -> Result<Option<InjectDisp
     Ok(Some(response_for(&path, file)))
 }
 
+/// Finds an output by its id, which may be written differently in a manually edited file.
+fn output_position(file: &InjectDisplaysFile, id: &str) -> Option<usize> {
+    let id = normalize_id(id);
+    file.outputs
+        .iter()
+        .position(|output| normalize_id(&output.id) == id)
+}
+
+pub async fn get_output(path: PathBuf, id: &str) -> Result<Option<DrmOutputProfile>> {
+    let mut file = read_inject_displays_file(&path).await?;
+    Ok(output_position(&file, id).map(|index| file.outputs.swap_remove(index)))
+}
+
+pub async fn add_output(
+    path: PathBuf,
+    mut output: DrmOutputProfile,
+) -> Result<InjectDisplaysResponse> {
+    let mut file = read_inject_displays_file(&path).await?;
+
+    if output.id.trim().is_empty() {
+        output.id = (1..)
+            .map(|index| format!("output-{index}"))
+            .find(|id| output_position(&file, id).is_none())
+            .unwrap_or_default();
+    } else {
+        output.id = normalize_id(&output.id);
+    }
+    if output_position(&file, &output.id).is_some() {
+        return Err(anyhow!("output id already exists: {}", output.id));
+    }
+
+    file.outputs.push(output);
+    write_inject_displays_file(&path, &file).await?;
+    Ok(response_for(&path, file))
+}
+
+/// Replaces or adds the output `id`. It is renamed if `output` has another id.
+pub async fn upsert_output(
+    path: PathBuf,
+    id: &str,
+    mut output: DrmOutputProfile,
+) -> Result<InjectDisplaysResponse> {
+    let mut file = read_inject_displays_file(&path).await?;
+    let new_id = if output.id.trim().is_empty() {
+        id
+    } else {
+        &output.id
+    };
+    output.id = normalize_id(new_id);
+
+    let existing = output_position(&file, id);
+    let same_id = output_position(&file, &output.id);
+    if same_id.is_some() && same_id != existing {
+        return Err(anyhow!("output id already exists: {}", output.id));
+    }
+    match existing {
+        Some(index) => file.outputs[index] = output,
+        None => file.outputs.push(output),
+    }
+
+    write_inject_displays_file(&path, &file).await?;
+    Ok(response_for(&path, file))
+}
+
+pub async fn delete_output(path: PathBuf, id: &str) -> Result<Option<InjectDisplaysResponse>> {
+    let mut file = read_inject_displays_file(&path).await?;
+    let Some(index) = output_position(&file, id) else {
+        return Ok(None);
+    };
+    file.outputs.remove(index);
+
+    write_inject_displays_file(&path, &file).await?;
+    Ok(Some(response_for(&path, file)))
+}
+
 impl DrmOutputProfile {
     /// The `hdmi_output_*` options as an output.
     fn from_config(cfg: &AppConfig) -> Self {
@@ -651,6 +752,44 @@ pub fn drm_outputs(cfg: &AppConfig) -> Vec<DrmOutputProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn outputs_can_be_edited() {
+        let path = std::env::temp_dir().join(format!("aa-proxy-out-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "[[outputs]]\nid = \"HDMI_1\"\nenabled = true\n").unwrap();
+        let ids = |response: &InjectDisplaysResponse| -> Vec<String> {
+            response.outputs.iter().map(|o| o.id.clone()).collect()
+        };
+        let output = |id: &str, rotation| DrmOutputProfile {
+            id: id.to_string(),
+            rotation,
+            ..DrmOutputProfile::default()
+        };
+
+        let added = add_output(path.clone(), output("", 0)).await.unwrap();
+        assert_eq!(ids(&added), ["HDMI_1", "output-1"]);
+        assert!(add_output(path.clone(), output("hdmi 1", 0)).await.is_err());
+        assert!(add_output(path.clone(), output("x", 45)).await.is_err());
+
+        // The manually written id is found and not duplicated
+        let saved = upsert_output(path.clone(), "HDMI_1", output("HDMI_1", 90)).await;
+        assert_eq!(ids(&saved.unwrap()), ["hdmi-1", "output-1"]);
+        let saved = get_output(path.clone(), "hdmi-1").await.unwrap().unwrap();
+        assert_eq!(saved.rotation, 90);
+
+        let renamed = upsert_output(path.clone(), "output-1", output("dsi", 0)).await;
+        assert_eq!(ids(&renamed.unwrap()), ["hdmi-1", "dsi"]);
+        let taken = upsert_output(path.clone(), "dsi", output("hdmi-1", 0)).await;
+        assert!(taken.is_err());
+
+        let left = delete_output(path.clone(), "hdmi-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ids(&left), ["dsi"]);
+        assert!(delete_output(path.clone(), "x").await.unwrap().is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn drm_outputs_replace_the_hdmi_options() {

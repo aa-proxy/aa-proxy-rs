@@ -493,7 +493,7 @@
         <div class="tool-heading di-top-heading">
           <div>
             <h2>🖥️ Display Injection</h2>
-            <p>Configure injected Cluster and Auxiliary displays for Android Auto.</p>
+            <p>Configure injected displays for Android Auto and the screens connected to this device.</p>
           </div>
           <button type="button" id="di-refresh" class="secondary">↻ Refresh</button>
         </div>
@@ -520,8 +520,72 @@
           </div>
           <div id="di-aux-list" class="di-cards"></div>
         </div>
+        <div class="tool-panel di-section-panel">
+          <div class="tool-panel-heading di-aux-heading">
+            <div><strong>Physical outputs</strong><small class="di-section-help">Screens connected to this device (HDMI, DSI). Each shows the main display or an injected one, also when Display Injection is disabled above.</small></div>
+            <button type="button" id="di-add-output">+ Add output</button>
+          </div>
+          <div id="di-output-list" class="di-cards"></div>
+        </div>
         <p class="tool-footnote" id="di-config-path"></p>
         <p class="tool-footnote">Profiles are saved through the existing Display Injection API. Restart or reconnect Android Auto to apply configuration changes.</p>
+
+        <div id="di-output-editor-overlay" class="di-modal-overlay" role="presentation" hidden>
+          <div class="di-editor" role="dialog" aria-modal="true" aria-labelledby="di-output-editor-heading" tabindex="-1">
+            <div class="di-editor-header">
+              <h3 id="di-output-editor-heading">Edit physical output</h3>
+              <button type="button" id="di-output-editor-x" class="secondary" aria-label="Close output editor">✕</button>
+            </div>
+            <form id="di-output-form" autocomplete="off" novalidate>
+              <label class="di-toggle-row">Enabled
+                <span class="di-switch"><input name="enabled" type="checkbox" /><span aria-hidden="true"></span></span>
+              </label>
+              <label>Output id <input type="text" name="id" maxlength="120" placeholder="e.g. hdmi-1, generated if empty" /></label>
+              <div class="di-number-grid di-cols-2">
+                <label>DRM device <input type="text" name="device" placeholder="/dev/dri/card0" /></label>
+                <label>Connector <input type="text" name="connector" placeholder="HDMI-A-1, empty: the first connected" /></label>
+                <label>Display <input type="text" name="display" list="di-output-displays" placeholder="main" /></label>
+                <datalist id="di-output-displays"></datalist>
+                <label>Rotation
+                  <select name="rotation"><option value="0">0°</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select>
+                </label>
+              </div>
+              <label class="di-toggle-row">Scaling
+                <span class="di-switch"><input name="scaling" type="checkbox" /><span aria-hidden="true"></span></span>
+              </label>
+              <fieldset class="di-insets"><legend>Crop</legend>
+                <label class="di-toggle-row">Enable crop
+                  <span class="di-switch"><input name="crop_enabled" type="checkbox" /><span aria-hidden="true"></span></span>
+                </label>
+                <div class="di-number-grid di-cols-2">
+                  <label>Mode
+                    <select name="crop_mode"><option value="percent">Percent</option><option value="pixel">Pixel</option></select>
+                  </label>
+                  <label>X <input type="number" name="crop_x" min="0" step="1" /></label>
+                  <label>Y <input type="number" name="crop_y" min="0" step="1" /></label>
+                  <label>Width <input type="number" name="crop_w" min="0" step="1" /></label>
+                  <label>Height <input type="number" name="crop_h" min="0" step="1" /></label>
+                </div>
+              </fieldset>
+              <fieldset class="di-insets"><legend>Touch input</legend>
+                <label class="di-toggle-row">Enable touch
+                  <span class="di-switch"><input name="touch_enabled" type="checkbox" /><span aria-hidden="true"></span></span>
+                </label>
+                <label>Touch device <input type="text" name="touch_device" placeholder="/dev/input/event0" /></label>
+                <div class="di-number-grid di-cols-2">
+                  <label>Touch rotation
+                    <select name="touch_rotation"><option value="0">0°</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select>
+                  </label>
+                </div>
+              </fieldset>
+              <p class="di-editor-error" id="di-output-editor-error" role="alert" hidden></p>
+              <div class="di-editor-footer">
+                <button type="button" class="secondary" id="di-output-editor-cancel">Cancel</button>
+                <button type="submit" id="di-output-editor-save">Save</button>
+              </div>
+            </form>
+          </div>
+        </div>
 
         <div id="di-editor-overlay" class="di-modal-overlay" role="presentation" hidden>
           <div class="di-editor" role="dialog" aria-modal="true" aria-labelledby="di-editor-heading" tabindex="-1">

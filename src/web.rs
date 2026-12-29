@@ -284,6 +284,16 @@ pub fn app(state: Arc<AppState>) -> Router {
                 .put(display_injection_display_put_handler)
                 .delete(display_injection_display_delete_handler),
         )
+        .route(
+            "/display-injection/outputs",
+            post(display_injection_output_post_handler),
+        )
+        .route(
+            "/display-injection/outputs/:id",
+            get(display_injection_output_get_handler)
+                .put(display_injection_output_put_handler)
+                .delete(display_injection_output_delete_handler),
+        )
         .route("/version", get(version_handler))
         .route("/ws", get(ws_handler))
         .route("/ws/location", get(ws_location_handler))
@@ -1936,6 +1946,64 @@ async fn display_injection_display_delete_handler(
             })),
         )
             .into_response(),
+        Err(e) => display_injection_error_response(e),
+    }
+}
+
+fn output_not_found(id: &str) -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "status": "error",
+            "message": format!("Output not found: {}", id),
+        })),
+    )
+        .into_response()
+}
+
+async fn display_injection_output_get_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let path = state.config.read().await.inject_displays_file.clone();
+    match inject_displays::get_output(path, &id).await {
+        Ok(Some(output)) => Json(output).into_response(),
+        Ok(None) => output_not_found(&id),
+        Err(e) => display_injection_error_response(e),
+    }
+}
+
+async fn display_injection_output_post_handler(
+    State(state): State<Arc<AppState>>,
+    Json(output): Json<inject_displays::DrmOutputProfile>,
+) -> impl IntoResponse {
+    let path = state.config.read().await.inject_displays_file.clone();
+    match inject_displays::add_output(path, output).await {
+        Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
+        Err(e) => display_injection_error_response(e),
+    }
+}
+
+async fn display_injection_output_put_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(output): Json<inject_displays::DrmOutputProfile>,
+) -> impl IntoResponse {
+    let path = state.config.read().await.inject_displays_file.clone();
+    match inject_displays::upsert_output(path, &id, output).await {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => display_injection_error_response(e),
+    }
+}
+
+async fn display_injection_output_delete_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let path = state.config.read().await.inject_displays_file.clone();
+    match inject_displays::delete_output(path, &id).await {
+        Ok(Some(response)) => Json(response).into_response(),
+        Ok(None) => output_not_found(&id),
         Err(e) => display_injection_error_response(e),
     }
 }

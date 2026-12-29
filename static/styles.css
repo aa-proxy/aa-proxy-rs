@@ -2266,6 +2266,7 @@ html {background-color:#0a0e14;}
 .di-page .di-global-copy small {font-size:.79rem;color:#a7bdc9;}
 .di-page .di-rules {font-size:.84rem;color:#bacad5;margin:0 0 16px;line-height:1.5;}
 .di-page .di-section-panel {margin:0 0 16px;}
+.di-page .di-section-help {display:block;color:#a7bdc9;font-size:.78rem;font-weight:400;margin-top:4px;line-height:1.4;max-width:62ch;}
 .di-page .di-cards {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr));gap:14px;}
 .di-page .di-card {border:1px solid rgba(20,184,166,.25);border-radius:13px;padding:15px;background:rgba(5,12,22,.35);min-width:0;}
 .di-page .di-card-head {display:flex;align-items:flex-start;justify-content:space-between;gap:12px;}
@@ -2298,7 +2299,9 @@ html {background-color:#0a0e14;}
 .di-page .di-editor-header button {padding:5px 11px;}
 .di-page .di-editor form {display:flex;flex-direction:column;gap:15px;}
 .di-page .di-editor form > label:not(.di-toggle-row):not(.di-keep) {display:block;}
-.di-page .di-editor input[type=text] {height:47px;padding:9px 12px;}
+.di-page .di-editor input[type=text],.di-page .di-editor select {height:47px;padding:9px 12px;min-width:0;width:100%;}
+.di-page .di-editor select {background-color:rgba(5,12,22,.6);color:#e6edf3;border:1px solid var(--border);border-radius:12px;}
+.di-page #di-output-form input:not([type=checkbox]),.di-page #di-output-form select {max-width:none;width:100%;}
 .di-page .di-number-grid {display:grid;gap:12px;min-width:0;}
 .di-page .di-cols-2 {grid-template-columns:repeat(2,minmax(0,1fr));}
 .di-page fieldset.di-choice-group,.di-page fieldset.di-insets {display:block!important;border:1px solid rgba(20,184,166,.18);padding:13px;border-radius:10px;margin:0;min-width:0;background:rgba(5,12,22,.25);}
