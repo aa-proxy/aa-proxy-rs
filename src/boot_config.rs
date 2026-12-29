@@ -1,17 +1,18 @@
 //! Keeps the HDMI part of the Raspberry Pi firmware `config.txt` in sync with
-//! the `hdmi_output_enabled` option.
+//! the `outputs` of the display injection file: HDMI is on when any of them is
+//! enabled (the DSI screens need the same driver).
 //!
-//! The aa-proxy option is the only source of truth. [`sync_hdmi`] is called on
-//! every path that saves the configuration and once at startup, so it does not
-//! matter who changed the option (web UI, companion app, a restored backup, a
-//! factory reset or a text editor). Only the marked block is ever touched, and
-//! the file is written only when its content really changes.
+//! That file is the only source of truth. [`sync_hdmi`] is called after every
+//! change of the outputs and once at startup, so it does not matter who changed
+//! them (web UI, companion app, a restored backup, a factory reset or a text
+//! editor). Only the marked block is ever touched, and `config.txt` is written
+//! only when its content really changes.
 
 use serde::Serialize;
 use simplelog::*;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 // module name for logging engine
@@ -28,7 +29,7 @@ const BLOCK_END: &str = "# END aa-proxy hdmi";
 /// 512 MB of RAM ([pi0]: Zero W, Zero 2 W; [pi3+]: 3A+, but also the 3B+).
 const BLOCK_LINES: &[&str] = &[
     BLOCK_BEGIN,
-    "# managed by aa-proxy (hdmi_output_enabled), do not edit",
+    "# managed by aa-proxy (outputs of Display Injection), do not edit",
     "[all]",
     "dtoverlay=vc4-kms-v3d",
     "[pi0]",
@@ -195,9 +196,10 @@ fn build_status(
     }
 }
 
-/// Makes `config.txt` match the option and reports the result. Does nothing on
-/// boards without `config.txt`. Blocking: use [`sync_hdmi`] in async code.
-pub fn sync_hdmi_blocking(enabled: bool) -> HdmiBootStatus {
+/// Makes `config.txt` match the outputs of the display injection file and reports
+/// the result. Does nothing on boards without `config.txt`. Blocking: use
+/// [`sync_hdmi`] in async code.
+pub fn sync_hdmi_blocking(inject_displays_file: &Path) -> HdmiBootStatus {
     let path = Path::new(CONFIG_TXT);
     if !path.exists() {
         return HdmiBootStatus {
@@ -211,7 +213,13 @@ pub fn sync_hdmi_blocking(enabled: bool) -> HdmiBootStatus {
 
     let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let driver_present = Path::new(VC4_DRIVER_DIR).exists();
-    let result = sync_file(path, enabled, driver_present);
+    // Leave HDMI as it is if the outputs are not known.
+    let outputs = crate::inject_displays::drm_outputs(inject_displays_file);
+    let enabled = outputs.as_ref().is_ok_and(|outputs| !outputs.is_empty());
+    let result = match outputs {
+        Ok(_) => sync_file(path, enabled, driver_present),
+        Err(e) => Err(format!("{e:#}")),
+    };
     let changed = matches!(result, Ok(true));
     let configured = fs::read_to_string(path).is_ok_and(|text| hdmi_configured(&text));
     let status = build_status(
@@ -236,8 +244,8 @@ pub fn sync_hdmi_blocking(enabled: bool) -> HdmiBootStatus {
 }
 
 /// See [`sync_hdmi_blocking`].
-pub async fn sync_hdmi(enabled: bool) -> Option<HdmiBootStatus> {
-    match tokio::task::spawn_blocking(move || sync_hdmi_blocking(enabled)).await {
+pub async fn sync_hdmi(inject_displays_file: PathBuf) -> Option<HdmiBootStatus> {
+    match tokio::task::spawn_blocking(move || sync_hdmi_blocking(&inject_displays_file)).await {
         Ok(status) => Some(status),
         Err(e) => {
             error!("{} HDMI update failed: {}", NAME, e);

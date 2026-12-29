@@ -778,59 +778,6 @@
           }
         },
         {
-          "title": "🖥️ Raspberry Pi HDMI output",
-          "requires": "mitm",
-          "advanced": true,
-          "values": {
-            "hdmi_output_enabled": {
-              "typ": "boolean",
-              "description": "Show the Android Auto video on a screen connected to the Raspberry Pi. No X11/Wayland desktop is needed and the head unit still gets the original video. Disabled by default. On Raspberry Pi images this also switches HDMI on or off in `config.txt` on the boot partition: reboot the device after changing this option. The other options below are not used if `inject_displays_file` defines `outputs`."
-            },
-            "hdmi_output_device": {
-              "typ": "string",
-              "description": "DRM device node of the screen. Default: `/dev/dri/card0`."
-            },
-            "hdmi_output_display": {
-              "typ": "string",
-              "description": "Display to show: `main` (default), `cluster`, `aux`, or the id of an injected display such as `aux-1`."
-            },
-            "hdmi_output_rotation": {
-              "typ": "integer",
-              "enum": [0, 90, 180, 270],
-              "description": "Clockwise rotation of the image in degrees. Default: 0."
-            },
-            "hdmi_output_scaling": {
-              "typ": "boolean",
-              "description": "Scale the image to the whole screen. If disabled, it is centered without scaling. Default: true."
-            },
-            "hdmi_output_crop_enabled": {
-              "typ": "boolean",
-              "description": "Show only a part of the image. With all crop x/y/w/h values at zero, the margins of the display are removed and the rest is center-cropped to the aspect ratio of the screen. Default: false."
-            },
-            "hdmi_output_crop_mode": {
-              "typ": "string",
-              "values": ["percent", "pixel"],
-              "description": "Interpret hdmi_output_crop_x/y/w/h as percentages of the decoded frame or exact decoded-frame pixels. Default: percent."
-            },
-            "hdmi_output_crop_x": {
-              "typ": "integer",
-              "description": "Crop X offset. Percent mode uses 0-100% of source width; pixel mode uses decoded-frame pixels. Default: 0."
-            },
-            "hdmi_output_crop_y": {
-              "typ": "integer",
-              "description": "Crop Y offset. Percent mode uses 0-100% of source height; pixel mode uses decoded-frame pixels. Default: 0."
-            },
-            "hdmi_output_crop_w": {
-              "typ": "integer",
-              "description": "Crop width. Percent mode uses 0-100% of source width; pixel mode uses decoded-frame pixels. Zero uses the remaining/full source dimension. Default: 0."
-            },
-            "hdmi_output_crop_h": {
-              "typ": "integer",
-              "description": "Crop height. Percent mode uses 0-100% of source height; pixel mode uses decoded-frame pixels. Zero uses the remaining/full source dimension. Default: 0."
-            }
-          }
-        },
-        {
           "title": "🔌 EV routing",
           "requires": "mitm",
           "values": {

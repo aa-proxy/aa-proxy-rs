@@ -35,7 +35,6 @@ pub const DEFAULT_SDR_UI_OVERRIDE_FILE: &str =
 pub const DEFAULT_INJECT_DISPLAYS_FILE: &str = concat!(base_config_dir!(), "/inject-displays.toml");
 pub const DEFAULT_MAP_ALBUM_ART_FILE: &str = "/data/aa-proxy-rs/map-album-art.png";
 pub const DEFAULT_OVERLAY_TEXT_PATH: &str = "/dev/shm/overlay.json";
-pub const DEFAULT_HDMI_DRM_DEVICE: &str = "/dev/dri/card0";
 
 pub type SharedConfig = Arc<RwLock<AppConfig>>;
 pub type SharedConfigJson = Arc<RwLock<ConfigJson>>;
@@ -730,28 +729,6 @@ pub struct AppConfig {
     /// If empty, auto-detected when `overlay_hw_accel` is `auto` or `v4l2`.
     #[serde(default)]
     pub overlay_v4l2_encoder: String,
-    /// Show the decoded Android Auto video on the HDMI output of the board (DRM/KMS).
-    /// Disabled by default; applies on the next Android Auto session. The `hdmi_output_*` options
-    /// are not used if `inject_displays_file` defines `outputs`.
-    pub hdmi_output_enabled: bool,
-    /// DRM device used for direct HDMI output (normally `/dev/dri/card0` on Raspberry Pi).
-    pub hdmi_output_device: PathBuf,
-    /// Display selected for HDMI output: `main`, `cluster`, `aux`, or an injected display id.
-    pub hdmi_output_display: String,
-    /// Clockwise HDMI output rotation in degrees: `0`, `90`, `180`, or `270`.
-    pub hdmi_output_rotation: u16,
-    /// Scale the decoded frame to the HDMI mode. Disable for 1:1 output when resolutions match.
-    pub hdmi_output_scaling: bool,
-    /// Crop the selected decoded frame before HDMI scaling. `percent` interprets
-    /// x/y/w/h as percentages of the decoded frame; `pixel` interprets them as
-    /// decoded-frame pixels. With all four values zero, the protocol margins are
-    /// removed and the remaining image is center-cropped to the HDMI aspect ratio.
-    pub hdmi_output_crop_enabled: bool,
-    pub hdmi_output_crop_mode: String,
-    pub hdmi_output_crop_x: u32,
-    pub hdmi_output_crop_y: u32,
-    pub hdmi_output_crop_w: u32,
-    pub hdmi_output_crop_h: u32,
     pub stats_interval: u16,
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub udc: Option<String>,
@@ -1336,17 +1313,6 @@ impl Default for AppConfig {
             overlay_hw_accel: OverlayHwAccel::None,
             overlay_v4l2_decoder: String::new(),
             overlay_v4l2_encoder: String::new(),
-            hdmi_output_enabled: false,
-            hdmi_output_device: DEFAULT_HDMI_DRM_DEVICE.into(),
-            hdmi_output_display: "main".to_string(),
-            hdmi_output_rotation: 0,
-            hdmi_output_scaling: true,
-            hdmi_output_crop_enabled: false,
-            hdmi_output_crop_mode: "percent".to_string(),
-            hdmi_output_crop_x: 0,
-            hdmi_output_crop_y: 0,
-            hdmi_output_crop_w: 0,
-            hdmi_output_crop_h: 0,
             stats_interval: 0,
             udc: None,
             usb_stick: None,
@@ -1825,17 +1791,6 @@ impl AppConfig {
         doc["overlay_hw_accel"] = value(self.overlay_hw_accel.to_string());
         doc["overlay_v4l2_decoder"] = value(self.overlay_v4l2_decoder.trim().to_string());
         doc["overlay_v4l2_encoder"] = value(self.overlay_v4l2_encoder.trim().to_string());
-        doc["hdmi_output_enabled"] = value(self.hdmi_output_enabled);
-        doc["hdmi_output_device"] = value(self.hdmi_output_device.display().to_string());
-        doc["hdmi_output_display"] = value(self.hdmi_output_display.trim().to_string());
-        doc["hdmi_output_rotation"] = value(self.hdmi_output_rotation as i64);
-        doc["hdmi_output_scaling"] = value(self.hdmi_output_scaling);
-        doc["hdmi_output_crop_enabled"] = value(self.hdmi_output_crop_enabled);
-        doc["hdmi_output_crop_mode"] = value(self.hdmi_output_crop_mode.to_string());
-        doc["hdmi_output_crop_x"] = value(self.hdmi_output_crop_x as i64);
-        doc["hdmi_output_crop_y"] = value(self.hdmi_output_crop_y as i64);
-        doc["hdmi_output_crop_w"] = value(self.hdmi_output_crop_w as i64);
-        doc["hdmi_output_crop_h"] = value(self.hdmi_output_crop_h as i64);
         doc["stats_interval"] = value(self.stats_interval as i64);
         if let Some(udc) = &self.udc {
             doc["udc"] = value(udc);

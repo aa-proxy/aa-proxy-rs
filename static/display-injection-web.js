@@ -131,10 +131,16 @@
       if(clearMessage)status(result.requires_reconnect?'Changes require a new AA session.':'Configuration loaded.');
     }catch(e){status(`Cannot load Display Injection: ${e.message}`,true);}
   }
+  // The outputs also switch HDMI on/off in the boot configuration of the Raspberry Pi.
+  async function hdmiMessage(){
+    try{const {message}=await request('/hdmi-status');return message?` ${message}`:'';}catch(_){return '';}
+  }
   async function mutate(url,method,data,success){
     if(busy)return;
     busy=true;status('Saving…');
-    try{const result=await request(url,method,data);state=result;status(success||'Saved. Reconnect Android Auto to apply.');return true;}
+    try{const result=await request(url,method,data);state=result;
+      const hdmi=url.startsWith(`${BASE}/outputs`)?await hdmiMessage():'';
+      status((success||'Saved. Reconnect Android Auto to apply.')+hdmi);return true;}
     catch(e){status(`Save failed: ${e.message}`,true);return false;}
     finally{
       // Refresh after releasing the mutation lock. Rendering while busy=true

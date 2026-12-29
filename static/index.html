@@ -2290,13 +2290,7 @@
             const el = document.getElementById(id);
             if (el && el.value === out[id]) el.value = "";
           }
-          // HDMI is switched on/off in the boot configuration of the Raspberry Pi.
-          let hdmi = null;
-          try {
-            const status = await fetch("/hdmi-status");
-            if (status.ok) hdmi = (await status.json()).message;
-          } catch (_) {}
-          showSnackbar("Configuration saved." + (hdmi ? " " + hdmi : ""), "success");
+          showSnackbar("Configuration saved.", "success");
         } catch (e) {
           showSnackbar("Save failed: " + e.message, "error");
         }

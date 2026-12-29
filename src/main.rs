@@ -1763,9 +1763,9 @@ fn main() -> Result<()> {
     }
     debug!("{} ⚙️ startup configuration: {:#?}", NAME, config);
 
-    // The option may have been changed outside of the web interface (restored
-    // backup, factory reset, edited file): bring config.txt in line with it.
-    boot_config::sync_hdmi_blocking(config.hdmi_output_enabled);
+    // The outputs may have been changed outside of the web interface (restored
+    // backup, factory reset, edited file): bring config.txt in line with them.
+    boot_config::sync_hdmi_blocking(&config.inject_displays_file);
 
     if let Some(ref wired) = config.wired {
         info!(

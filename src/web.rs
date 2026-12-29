@@ -1973,13 +1973,17 @@ async fn display_injection_output_get_handler(
     }
 }
 
+// HDMI is synchronized before the response: the client may request a reboot right after it.
 async fn display_injection_output_post_handler(
     State(state): State<Arc<AppState>>,
     Json(output): Json<inject_displays::DrmOutputProfile>,
 ) -> impl IntoResponse {
     let path = state.config.read().await.inject_displays_file.clone();
-    match inject_displays::add_output(path, output).await {
-        Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
+    match inject_displays::add_output(path.clone(), output).await {
+        Ok(response) => {
+            crate::boot_config::sync_hdmi(path).await;
+            (StatusCode::CREATED, Json(response)).into_response()
+        }
         Err(e) => display_injection_error_response(e),
     }
 }
@@ -1990,8 +1994,11 @@ async fn display_injection_output_put_handler(
     Json(output): Json<inject_displays::DrmOutputProfile>,
 ) -> impl IntoResponse {
     let path = state.config.read().await.inject_displays_file.clone();
-    match inject_displays::upsert_output(path, &id, output).await {
-        Ok(response) => Json(response).into_response(),
+    match inject_displays::upsert_output(path.clone(), &id, output).await {
+        Ok(response) => {
+            crate::boot_config::sync_hdmi(path).await;
+            Json(response).into_response()
+        }
         Err(e) => display_injection_error_response(e),
     }
 }
@@ -2001,8 +2008,11 @@ async fn display_injection_output_delete_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
     let path = state.config.read().await.inject_displays_file.clone();
-    match inject_displays::delete_output(path, &id).await {
-        Ok(Some(response)) => Json(response).into_response(),
+    match inject_displays::delete_output(path.clone(), &id).await {
+        Ok(Some(response)) => {
+            crate::boot_config::sync_hdmi(path).await;
+            Json(response).into_response()
+        }
         Ok(None) => output_not_found(&id),
         Err(e) => display_injection_error_response(e),
     }
@@ -2795,17 +2805,13 @@ async fn update_config_entry(
             .into_response();
     }
 
-    // The boxed error is not Send and must not live across the await below
-    match AppConfig::load(config_path).map_err(|e| e.to_string()) {
+    match AppConfig::load(config_path) {
         Ok(new_cfg) => {
             crash::set_crash_handler_enabled(
                 new_cfg.crash_handler_enabled && !crate::log_buffer::ram_only(),
             );
             crash::set_crash_dir(new_cfg.crash_dir.clone());
-            let hdmi_enabled = new_cfg.hdmi_output_enabled;
             *cfg = new_cfg;
-            drop(cfg);
-            crate::boot_config::sync_hdmi(hdmi_enabled).await;
             info!(
                 "{} Config entry updated: {} = {}",
                 NAME,
@@ -2884,11 +2890,11 @@ async fn apply_wasm_config_values_from_root(
     Ok(())
 }
 
-/// Boot-level HDMI state, e.g. whether a reboot is needed to apply the option.
+/// Boot-level HDMI state, e.g. whether a reboot is needed to apply the outputs.
 /// Repeats the (idempotent) sync to report its errors too.
 async fn hdmi_status_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let enabled = state.config.read().await.hdmi_output_enabled;
-    match crate::boot_config::sync_hdmi(enabled).await {
+    let path = state.config.read().await.inject_displays_file.clone();
+    match crate::boot_config::sync_hdmi(path).await {
         Some(status) => Json(status).into_response(),
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -2945,8 +2951,6 @@ async fn set_config(
         *cfg = new_cfg.clone();
         cfg.save((&state.config_file).to_path_buf());
     }
-    // Before the response: the client may request a reboot right after it.
-    crate::boot_config::sync_hdmi(new_cfg.hdmi_output_enabled).await;
 
     let mut response_json = serde_json::to_value(new_cfg).unwrap_or_else(|_| json!({}));
 

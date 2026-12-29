@@ -1712,7 +1712,12 @@ pub fn register_drm_outputs_from_sdr(
 
     let mut outputs = Vec::new();
     let mut configs = Vec::new();
-    for profile in crate::inject_displays::drm_outputs(cfg) {
+    let profiles =
+        crate::inject_displays::drm_outputs(&cfg.inject_displays_file).unwrap_or_else(|err| {
+            warn!("overlay: cannot read the DRM/KMS outputs: {:#}", err);
+            Vec::new()
+        });
+    for profile in profiles {
         let Some((channel, video)) = output_channel(sdr, &profile.display, injected_display_ids)
         else {
             warn!(

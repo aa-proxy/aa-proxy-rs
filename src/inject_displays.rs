@@ -1,9 +1,7 @@
-use crate::config::AppConfig;
 use crate::drm_output::{Crop, CropMode};
 use crate::mitm::protos::{DisplayType, KeyCode, VideoCodecResolutionType, VideoFrameRateType};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use simplelog::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -181,7 +179,7 @@ pub struct InjectDisplaysFile {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub displays: Vec<InjectDisplayProfile>,
-    /// Screens connected to this device. If empty, the `hdmi_output_*` options are used.
+    /// Screens connected to this device.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<DrmOutputProfile>,
 }
@@ -209,8 +207,13 @@ pub struct DrmOutputProfile {
     pub connector: String,
     /// Injected display profile id or main/cluster/aux.
     pub display: String,
+    /// Clockwise rotation of the image.
     pub rotation: u16,
+    /// Scale the image to the whole screen, otherwise it is centered.
     pub scaling: bool,
+    /// Show only a part of the decoded frame, given by crop_x/y/w/h in percent or pixels (see
+    /// crop_mode). With all four at zero the margins of the display are removed and the rest is
+    /// center-cropped to the aspect ratio of the screen.
     pub crop_enabled: bool,
     pub crop_mode: String,
     pub crop_x: u32,
@@ -695,25 +698,6 @@ pub async fn delete_output(path: PathBuf, id: &str) -> Result<Option<InjectDispl
 }
 
 impl DrmOutputProfile {
-    /// The `hdmi_output_*` options as an output.
-    fn from_config(cfg: &AppConfig) -> Self {
-        Self {
-            id: "hdmi".to_string(),
-            enabled: cfg.hdmi_output_enabled,
-            device: cfg.hdmi_output_device.clone(),
-            display: cfg.hdmi_output_display.clone(),
-            rotation: cfg.hdmi_output_rotation,
-            scaling: cfg.hdmi_output_scaling,
-            crop_enabled: cfg.hdmi_output_crop_enabled,
-            crop_mode: cfg.hdmi_output_crop_mode.clone(),
-            crop_x: cfg.hdmi_output_crop_x,
-            crop_y: cfg.hdmi_output_crop_y,
-            crop_w: cfg.hdmi_output_crop_w,
-            crop_h: cfg.hdmi_output_crop_h,
-            ..Self::default()
-        }
-    }
-
     /// `margins` are the width and height margins of the shown display.
     pub fn crop(&self, margins: (usize, usize)) -> Option<Crop> {
         self.crop_enabled.then(|| Crop {
@@ -728,25 +712,11 @@ impl DrmOutputProfile {
     }
 }
 
-/// Returns the enabled outputs: the `outputs` of the display injection file, or the one of the
-/// `hdmi_output_*` options if there are none.
-pub fn drm_outputs(cfg: &AppConfig) -> Vec<DrmOutputProfile> {
-    let mut outputs = match read_inject_displays_file_sync(&cfg.inject_displays_file) {
-        Ok(file) => file.outputs,
-        Err(err) => {
-            warn!(
-                "DRM/KMS outputs: failed to read {}: {:#}",
-                cfg.inject_displays_file.display(),
-                err
-            );
-            Vec::new()
-        }
-    };
-    if outputs.is_empty() {
-        outputs.push(DrmOutputProfile::from_config(cfg));
-    }
+/// Returns the enabled outputs of the display injection file.
+pub fn drm_outputs(path: &Path) -> Result<Vec<DrmOutputProfile>> {
+    let mut outputs = read_inject_displays_file_sync(path)?.outputs;
     outputs.retain(|output| output.enabled);
-    outputs
+    Ok(outputs)
 }
 
 #[cfg(test)]
@@ -792,19 +762,9 @@ mod tests {
     }
 
     #[test]
-    fn drm_outputs_replace_the_hdmi_options() {
-        let path =
-            std::env::temp_dir().join(format!("aa-proxy-outputs-{}.toml", std::process::id()));
-        let mut cfg = AppConfig::default();
-        cfg.inject_displays_file = path.clone();
-        assert!(drm_outputs(&cfg).is_empty());
-
-        cfg.hdmi_output_enabled = true;
-        cfg.hdmi_output_rotation = 90;
-        let outputs = drm_outputs(&cfg);
-        assert_eq!(outputs.len(), 1);
-        assert_eq!((outputs[0].rotation, outputs[0].scaling), (90, true));
-        assert_eq!(outputs[0].crop((0, 0)), None);
+    fn only_enabled_outputs_are_used() {
+        let path = std::env::temp_dir().join(format!("aa-proxy-out-{}.toml", uuid::Uuid::new_v4()));
+        assert!(drm_outputs(&path).unwrap().is_empty());
 
         std::fs::write(
             &path,
@@ -812,10 +772,15 @@ mod tests {
              [[outputs]]\nid = \"off\"\n",
         )
         .unwrap();
-        let outputs = drm_outputs(&cfg);
-        std::fs::remove_file(&path).unwrap();
+        let outputs = drm_outputs(&path).unwrap();
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].connector, "DSI-1");
         assert_eq!((outputs[0].rotation, outputs[0].touch_rotation), (0, 0));
+        assert!(outputs[0].scaling);
+        assert_eq!(outputs[0].crop((0, 0)), None);
+
+        std::fs::write(&path, "[[outputs]]\n").unwrap();
+        assert!(drm_outputs(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 }

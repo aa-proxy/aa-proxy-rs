@@ -288,68 +288,57 @@ Note: an incomplete or invalid JSON is not an error, but the overlay then falls 
 | `only_main_display` | `true` | Apply only to the main display; `false` shows this overlay also on the cluster/auxiliary displays that have no [overlay file of their own](#overlay-on-cluster-and-auxiliary-displays) |
 | `cap_video_fps_to_30` | `true` | Cap `VIDEO_FPS_60` to 30 in the `ServiceDiscoveryResponse` while the overlay is enabled |
 
-#### Direct HDMI output of a Raspberry Pi
+#### Direct output to the screens of a Raspberry Pi (HDMI, DSI)
 
-aa-proxy-rs can show the Android Auto video of the main or an injected display on a screen connected
-to the Raspberry Pi, without a desktop (X11 or Wayland): the decoded frames go directly to the kernel
-(DRM/KMS). The head unit still gets the original video. The feature is disabled by default and needs
-`mitm`:
+aa-proxy-rs can show the Android Auto video of the main or an injected display on the screens
+connected to the Raspberry Pi, without a desktop (X11 or Wayland): the decoded frames go directly to
+the kernel (DRM/KMS). The head unit still gets the original video. It needs `mitm`, and
+`overlay_hw_accel = "auto"` is recommended, because the default is the software H.264 decoder.
 
-```toml
-hdmi_output_enabled = true
-hdmi_output_device = "/dev/dri/card0"
-hdmi_output_display = "main"      # main, cluster, aux or the id of an injected display
-hdmi_output_rotation = 0          # clockwise: 0, 90, 180 or 270 degrees
-hdmi_output_scaling = true        # scale the image to the whole screen
-hdmi_output_crop_enabled = false
-hdmi_output_crop_mode = "percent" # percent or pixel, unit of the values below
-hdmi_output_crop_x = 0
-hdmi_output_crop_y = 0
-hdmi_output_crop_w = 0            # 0 = up to the edge of the frame
-hdmi_output_crop_h = 0
-overlay_hw_accel = "auto"         # recommended: the default is the software H.264 decoder
-```
-
-`hdmi_output_enabled` is the only switch you need, no matter if you change it in the web interface,
-in the companion app or in `config.toml`. HDMI itself is off in the Raspberry Pi images, so
-aa-proxy-rs also adds the `vc4-kms-v3d` overlay to `/uboot/config.txt` (or removes it) and you have
-to **reboot the device** to apply the change; the web interface tells you when it is needed. Only the
-lines between `# BEGIN aa-proxy hdmi` and `# END aa-proxy hdmi` are managed. If you load the
-overlay yourself elsewhere in the file, aa-proxy-rs leaves it alone. This needs a system image with
-the HDMI driver; updating an older one is enough, the SD card does not have to be flashed again.
-The other HDMI options apply after the next Android Auto reconnect.
-
-If no screen is connected, the error is logged and Android Auto works as usual. The crop is taken
-from the decoded frame, before the rotation and scaling. With all four crop values set to 0, the
-margins of the display are removed and the rest is center-cropped to the aspect ratio of the screen.
-Without scaling the image is centered on the screen: a smaller one is surrounded by black, a larger
-one is clipped on the edges, and a warning is logged when the sizes differ.
-
-To use more screens at the same time, define them as `outputs` in the `inject_displays_file`
-(`inject-displays.toml`). As soon as there is any, the `hdmi_output_*` options above are not used,
-except that `hdmi_output_enabled` still switches HDMI on in `config.txt`:
+Add the screens as *Physical outputs* on the *Display Injection* page of the web interface, or as
+`outputs` in the `inject_displays_file` (`inject-displays.toml`). They don't depend on the switch
+which enables Display Injection:
 
 ```toml
 [[outputs]]
-id = "hdmi-1"            # name used in the logs
+id = "hdmi-1"            # any unique name
 enabled = true           # default: false
 device = "/dev/dri/card0"
 connector = "HDMI-A-1"   # as in /sys/class/drm; the first connected one if empty
-display = "cluster-1"
-rotation = 270           # rotation, scaling and crop_* work like the options above
-scaling = true
+display = "main"         # main, cluster, aux or the id of an injected display
+rotation = 0             # clockwise: 0, 90, 180 or 270 degrees
+scaling = true           # scale the image to the whole screen
 crop_enabled = false
+crop_mode = "percent"    # percent or pixel, unit of the values below
+crop_x = 0
+crop_y = 0
+crop_w = 0               # 0 = up to the edge of the frame
+crop_h = 0
 
 [[outputs]]
 id = "dsi-1"
 enabled = true
-device = "/dev/dri/card0"
 connector = "DSI-1"
 display = "auxiliary-1"
 touch_enabled = true     # default: false
 touch_device = "/dev/input/event2"
 touch_rotation = 0       # clockwise: 0, 90, 180 or 270 degrees
 ```
+
+The display driver is off in the Raspberry Pi images, so aa-proxy-rs adds the `vc4-kms-v3d` overlay to
+`/uboot/config.txt` when any output is enabled (and removes it when there is none). You have to
+**reboot the device** to apply this; the web interface tells you when it is needed. If you edit
+`inject-displays.toml` yourself, `config.txt` is updated at the next start of aa-proxy-rs. Only the
+lines between `# BEGIN aa-proxy hdmi` and `# END aa-proxy hdmi` are managed. If you load the
+overlay yourself elsewhere in the file, aa-proxy-rs leaves it alone. This needs a system image with
+the HDMI driver; updating an older one is enough, the SD card does not have to be flashed again.
+Other changes of the outputs apply after the next Android Auto reconnect.
+
+If no screen is connected, the error is logged and Android Auto works as usual. The crop is taken
+from the decoded frame, before the rotation and scaling. With all four crop values set to 0, the
+margins of the display are removed and the rest is center-cropped to the aspect ratio of the screen.
+Without scaling the image is centered on the screen: a smaller one is surrounded by black, a larger
+one is clipped on the edges, and a warning is logged when the sizes differ.
 
 With `touch_enabled` the touches of the given evdev touchscreen are sent to the display shown on that
 output. It has to be an injected display with both `input_source` and `input_touchscreen` enabled.
