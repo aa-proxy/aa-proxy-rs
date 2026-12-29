@@ -715,7 +715,8 @@ pub struct AppConfig {
         deserialize_with = "empty_string_as_default_overlay_font_path"
     )]
     pub overlay_font_path: PathBuf,
-    /// Hardware acceleration backend for the video overlay:
+    /// Hardware acceleration backend for the video overlay and for decoding the video shown on the
+    /// HDMI/DSI outputs (also when the overlay is off):
     /// `none` (default, pure-Rust software), `auto` (auto-detect V4L2 M2M hardware codecs, then
     /// the Sophgo CVI codec), `v4l2` (force V4L2 M2M hardware codecs with software fallback)
     /// or `cvi` (force the Sophgo SG2000/SG2002 hardware codec with software fallback).
