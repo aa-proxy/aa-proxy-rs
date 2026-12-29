@@ -246,7 +246,7 @@ On the **Milk-V Duo S** (Sophgo SG2000/SG2002) the hardware H.264 codec is not a
    ```
    The `[all]` line is needed because the file ends with a model-specific section. `gpu_mem_512` / `gpu_mem_1024` are set explicitly, because the images already define them and they take precedence over a plain `gpu_mem` on boards with 512 MB / 1 GB of RAM.
 2. Reboot and check that the codec devices exist (usually `/dev/video10` is the decoder and `/dev/video11` the encoder): `ls -l /dev/video10 /dev/video11`
-3. Set `overlay_hw_accel = "auto"` in `config.toml`. The log line `V4L2 M2M hardware acceleration enabled` confirms that the hardware codecs are used; otherwise the software pipeline is.
+3. Set `overlay_hw_accel = "auto"` in `config.toml`. The log line `V4L2 M2M hardware acceleration enabled` confirms that the hardware codecs are used; otherwise the software pipeline is. (With the overlay off and only a [screen output](#hardware-decoding-for-the-screens) in use, look for `initialized V4L2 M2M hardware decoder` instead.)
 
 The Raspberry Pi Zero W and Raspberry Pi 5 images do not include the codec driver.
 
@@ -292,8 +292,8 @@ Note: an incomplete or invalid JSON is not an error, but the overlay then falls 
 
 aa-proxy-rs can show the Android Auto video of the main or an injected display on the screens
 connected to the Raspberry Pi, without a desktop (X11 or Wayland): the decoded frames go directly to
-the kernel (DRM/KMS). The head unit still gets the original video. It needs `mitm`, and
-`overlay_hw_accel = "auto"` is recommended, because the default is the software H.264 decoder.
+the kernel (DRM/KMS). The head unit still gets the original video. It needs `mitm`. The video is decoded
+on the CPU by default, see [below](#hardware-decoding-for-the-screens) how to use the hardware decoder.
 
 Add the screens as *Physical outputs* on the *Display Injection* page of the web interface, or as
 `outputs` in the `inject_displays_file` (`inject-displays.toml`). They don't depend on the switch
@@ -346,6 +346,26 @@ output. It has to be an injected display with both `input_source` and `input_tou
 not follow `rotation`, because some touchscreens rotate their coordinates themselves. The crop and
 scaling of the output are taken into account. Only one finger is supported. Android Auto decides what
 a touch does: Google Maps on an auxiliary display, for example, ignores map gestures.
+
+##### Hardware decoding for the screens
+The outputs use the same H.264 decoder setting as the video overlay, but the overlay itself can stay off
+(`overlay_enabled = false`). The default is the software decoder. To use the hardware one on a
+**Raspberry Pi 3, 4 or Zero 2 W**:
+
+1. Raise the GPU memory to 128 MB in `/uboot/config.txt` and reboot, as described in *Raspberry Pi:
+   enabling hardware acceleration* in the [Video overlay](#video-overlay) section. Enabling an output
+   does not do this for you. It takes 64 MB more from Linux than the default of the images.
+2. Set `overlay_hw_accel` to `auto` in the web interface (or in `config.toml`) and reconnect Android Auto.
+3. Look for `initialized V4L2 M2M hardware decoder /dev/video10` in the log. Without this line the video is
+   decoded on the CPU. The screen shows the picture in both cases, so it does not tell you which decoder
+   is used.
+
+The Raspberry Pi Zero W and Raspberry Pi 5 always decode on the CPU: their images do not include the codec
+driver, and the Raspberry Pi 5 has no hardware H.264 decoder at all.
+
+Only the decoding is done in hardware. Scaling, rotation, cropping and the color conversion always run on
+the CPU, and their cost grows with the resolution of the screen. When the CPU cannot keep up, the screen
+skips frames; this is most likely with a Full HD screen on the slower boards.
 
 #### Tuning the V4L2 hardware encoder
 The defaults are the safest choice for car head units. If the picture gets blurry in motion (e.g. a scrolling map), you can experiment with these keys:
