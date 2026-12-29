@@ -73,6 +73,7 @@ use simplelog::*;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{io::Cursor, path::Path, sync::Arc};
 use tar::Archive;
 use tar::Builder;
@@ -2487,6 +2488,14 @@ async fn get_config_data_tree(State(state): State<Arc<AppState>>) -> impl IntoRe
     Json(cfg)
 }
 
+/// The time has already been set by a client since the start (and saved to the hardware clock).
+static TIME_SET: AtomicBool = AtomicBool::new(false);
+
+/// Is `requested` so close to `now` that setting the clock again makes no sense?
+fn is_current_time(requested: OffsetDateTime, now: OffsetDateTime) -> bool {
+    (requested - now).abs() <= time::Duration::SECOND
+}
+
 /// POST /set-time
 /// Body: plain text, e.g. "2025-10-15T16:20:22+02:00"
 pub async fn set_time_handler(body: RawBody) -> impl IntoResponse {
@@ -2516,6 +2525,11 @@ pub async fn set_time_handler(body: RawBody) -> impl IntoResponse {
     // Convert to UTC
     let utc = parsed.to_offset(time::UtcOffset::UTC);
 
+    // The companion app repeats the request when it reconnects
+    if TIME_SET.load(Ordering::Relaxed) && is_current_time(utc, OffsetDateTime::now_utc()) {
+        return (StatusCode::OK, "System time is already correct").into_response();
+    }
+
     // Set system time via libc::clock_settime()
     // Requires CAP_SYS_TIME or root privileges
     let ts = libc::timespec {
@@ -2534,6 +2548,7 @@ pub async fn set_time_handler(body: RawBody) -> impl IntoResponse {
 
     info!("{} 🕰️ system time set to: <b>{}</>", NAME, utc);
     save_time_to_rtc().await;
+    TIME_SET.store(true, Ordering::Relaxed);
     crate::night_mode::system_time_changed();
     (StatusCode::OK, format!("System time set to {utc}")).into_response()
 }
@@ -3142,6 +3157,21 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_time_tolerance() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        for (ms, expected) in [
+            (0, true),
+            (999, true),
+            (-999, true),
+            (1001, false),
+            (-1001, false),
+        ] {
+            let requested = now + time::Duration::milliseconds(ms);
+            assert_eq!(is_current_time(requested, now), expected, "{ms} ms");
+        }
+    }
     use crate::mitm::protos::{
         DisplayType, MediaSinkService, Service, ServiceDiscoveryResponse, VideoCodecResolutionType,
         VideoConfiguration,
