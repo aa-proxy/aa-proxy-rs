@@ -74,7 +74,10 @@ This project is currently tested and built for the following boards that support
 - [Radxa Zero 3W](https://radxa.com/products/zeros/zero3w/)
 - [MilkV DuoS](https://milkv.io/duo-s)
 - Orange Pi Zero 2W
-- Carlinkit U2AC "AutoKit" (community mainline Linux firmware, see [details](https://aa-proxy.github.io/docs/supported-hardware#carlinkit-u2ac-autokit))
+
+Community ports (**not official**, made and maintained by other people):
+- Carlinkit U2AC "AutoKit" (see [details](https://aa-proxy.github.io/docs/supported-hardware#carlinkit-u2ac-autokit))
+- Generic Ingenic X1600 / AIC8800D80 dongles (see [details](https://aa-proxy.github.io/docs/supported-hardware#generic-ingenic-x1600-aic8800d80-dongles))
 
 More details: https://aa-proxy.github.io/docs/supported-hardware
 
