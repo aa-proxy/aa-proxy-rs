@@ -690,7 +690,8 @@ initiate AndroidAuto connection. If I am correct this was called `dongle mode` i
 If you provide `connect` option with default `00:00:00:00:00:00` wildcard address, then the daemon is trying to connect to known (paired?) bluetooth devices (phones) in a loop
 (the **bluetoothd** have a cached list of recently connected devices in /var/lib/bluetooth).<br>
 If you set this option to specific `MAC_ADDRESS` where MAC_ADDRESS is the MAC of your phone (bluetooth), then the aa-proxy-rs will try to connect only to this specified device
-in a loop (ignoring all **bluetoothd** cached devices).
+in a loop (ignoring all **bluetoothd** cached devices).<br>
+In both cases any other phone paired with aa-proxy-rs can still connect by itself: the first phone which gets through is used.
 
 ## Building
 

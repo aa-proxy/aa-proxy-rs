@@ -62,6 +62,62 @@ fn connect_attempt_timeout(limit_secs: u64) -> Duration {
     }
 }
 
+/// The phone being called by `try_connect_bluetooth_addresses` right now, if any.
+type DialedPhone = std::sync::Mutex<Option<Address>>;
+
+fn set_dialed_phone(dialed: &DialedPhone, addr: Option<Address>) {
+    *dialed.lock().unwrap_or_else(|e| e.into_inner()) = addr;
+}
+
+fn dialed_phone(dialed: &DialedPhone) -> Option<Address> {
+    *dialed.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long to let our own call to a phone finish when the same phone opened AA RFCOMM first.
+const DIAL_FINISH_GRACE: Duration = Duration::from_secs(1);
+
+/// Which side made the first contact, see `dial_or_accept`.
+#[derive(Debug, PartialEq)]
+enum FirstContact<T> {
+    /// We reached the phone at this index of the address list.
+    Dialed(usize),
+    /// A phone opened AA RFCOMM by itself.
+    Inbound {
+        addr: Address,
+        stream: T,
+        /// Another phone we were calling at that moment: BlueZ keeps the abandoned call pending
+        /// until it gets a Disconnect().
+        abandoned: Option<Address>,
+    },
+}
+
+/// Call the known phones (`dial`) and at the same time accept a phone which connects by itself
+/// (`inbound`); the first one wins.
+///
+/// `dial` retries for as long as no known phone is around. Without listening meanwhile, any other
+/// phone would never get through, so it could not become a known one either.
+async fn dial_or_accept<T>(
+    dial: impl std::future::Future<Output = Result<usize>>,
+    inbound: impl std::future::Future<Output = Result<(Address, T)>>,
+    dialed: &DialedPhone,
+) -> Result<FirstContact<T>> {
+    tokio::pin!(dial);
+    let (addr, stream) = tokio::select! {
+        biased;
+        idx = &mut dial => return Ok(FirstContact::Dialed(idx?)),
+        conn = inbound => conn?,
+    };
+    if dialed_phone(dialed) == Some(addr) {
+        // The phone answered our call with AA RFCOMM before connect_profile() returned.
+        let _ = timeout(DIAL_FINISH_GRACE, &mut dial).await;
+    }
+    Ok(FirstContact::Inbound {
+        addr,
+        stream,
+        abandoned: dialed_phone(dialed).filter(|other| *other != addr),
+    })
+}
+
 /// Whether the peer already closed or reset a freshly accepted socket, checked without blocking
 /// and without consuming data (`recv` with `MSG_PEEK | MSG_DONTWAIT`).
 ///
@@ -5982,11 +6038,13 @@ impl Bluetooth {
                     let start = self.connect_start_index(&addresses);
                     info!("{} 🧲 Attempting to start an AndroidAuto phone session via bluetooth with the following devices, in this order: {:?}", NAME, Self::in_connect_order(&addresses, start));
                     if !self.dongle_mode {
+                        let dialed = DialedPhone::default();
                         let try_connect_bluetooth_addresses_retry = || async {
                             let connected = Bluetooth::try_connect_bluetooth_addresses(
                                 &adapter_cloned,
                                 &addresses,
                                 start,
+                                &dialed,
                             )
                             .await?;
 
@@ -6063,68 +6121,42 @@ impl Bluetooth {
         &mut self,
         bt_timeout: Duration,
         reason: &str,
-        reject_addr: Option<Address>,
     ) -> Result<(Address, Stream)> {
         let handle_aa = self
             .handle_aa
             .as_mut()
             .ok_or("AA Wireless local server profile is not registered in this mode")?;
 
-        let start = Instant::now();
         info!(
             "{} 🧪 bt-wireless-proxy: waiting up to {:?} for PHONE AA Wireless RFCOMM ({})",
             NAME, bt_timeout, reason
         );
 
-        loop {
-            let elapsed = start.elapsed();
-            if elapsed >= bt_timeout {
-                return Err(format!(
+        timeout(bt_timeout, Self::accept_phone_aa_profile(handle_aa, reason))
+            .await
+            .map_err(|_| {
+                format!(
                     "timed out after {:?} waiting for PHONE AA Wireless RFCOMM ({})",
                     bt_timeout, reason
                 )
-                .into());
-            }
-            let remaining = bt_timeout - elapsed;
+            })?
+    }
 
-            let req = timeout(remaining, handle_aa.next())
-                .await
-                .map_err(|_| {
-                    format!(
-                        "timed out after {:?} waiting for PHONE AA Wireless RFCOMM ({})",
-                        bt_timeout, reason
-                    )
-                })?
-                .ok_or(
-                    "AA Wireless local server profile ended while waiting for PHONE AA RFCOMM",
-                )?;
-            let addr = req.device().clone();
+    /// Accept the next live AA Wireless RFCOMM connection. Can be cancelled at any time without
+    /// losing a connection.
+    async fn accept_phone_aa_profile(
+        handle_aa: &mut ProfileHandle,
+        reason: &str,
+    ) -> Result<(Address, Stream)> {
+        loop {
+            let req = handle_aa.next().await.ok_or(
+                "AA Wireless local server profile ended while waiting for PHONE AA RFCOMM",
+            )?;
+            let addr = req.device();
             info!(
                 "{} 📱 AA Wireless Profile: inbound RFCOMM from <b>{}</> while {}",
                 NAME, addr, reason
             );
-
-            if reject_addr == Some(addr) {
-                warn!(
-                    "{} 🧪 bt-wireless-proxy: inbound AA Wireless RFCOMM came from HU {}; accepting and dropping it while waiting for phone ({})",
-                    NAME,
-                    addr,
-                    reason
-                );
-                match req.accept() {
-                    Ok(mut duplicate) => {
-                        let _ = duplicate.shutdown().await;
-                    }
-                    Err(e) => warn!(
-                        "{} 🧪 bt-wireless-proxy: failed to accept/drop duplicate HU AA RFCOMM from {} while {}: {}",
-                        NAME,
-                        addr,
-                        reason,
-                        e
-                    ),
-                }
-                continue;
-            }
 
             let stream = req.accept()?;
             if let Some(why) = accepted_socket_dead(&stream) {
@@ -6175,11 +6207,13 @@ impl Bluetooth {
                     let start = self.connect_start_index(&addresses);
                     info!("{} 🧲 Attempting to start an AndroidAuto session via bluetooth with the following devices, in this order: {:?}", NAME, Self::in_connect_order(&addresses, start));
                     if !self.dongle_mode {
+                        let dialed = DialedPhone::default();
                         let try_connect_bluetooth_addresses_retry = || async {
                             let connected = Bluetooth::try_connect_bluetooth_addresses(
                                 &adapter_cloned,
                                 &addresses,
                                 start,
+                                &dialed,
                             )
                             .await?;
 
@@ -6195,7 +6229,7 @@ impl Bluetooth {
                             ))
                             .without_max_times();
 
-                        let connected = try_connect_bluetooth_addresses_retry
+                        let dial = try_connect_bluetooth_addresses_retry
                             // Retry with exponential backoff
                             .retry(retry_policy)
                             // Sleep implementation, required if no feature has been enabled
@@ -6209,9 +6243,35 @@ impl Bluetooth {
                                         NAME, err, dur
                                     );
                                 },
-                            )
-                            .await?;
-                        self.note_connected(&addresses, connected);
+                            );
+                        let handle_aa = self.handle_aa.as_mut();
+                        let inbound = async {
+                            match handle_aa {
+                                Some(handle_aa) => {
+                                    Self::accept_phone_aa_profile(
+                                        handle_aa,
+                                        "calling the known phones",
+                                    )
+                                    .await
+                                }
+                                None => std::future::pending().await,
+                            }
+                        };
+
+                        match dial_or_accept(async { dial.await }, inbound, &dialed).await? {
+                            FirstContact::Dialed(idx) => self.note_connected(&addresses, idx),
+                            FirstContact::Inbound {
+                                addr,
+                                stream,
+                                abandoned,
+                            } => {
+                                if let Some(other) = abandoned {
+                                    Self::cancel_dial(&adapter_cloned, other);
+                                }
+                                self.note_inbound(&addresses, addr);
+                                return Ok((addr, stream));
+                            }
+                        }
                     } else {
                         for addr in addresses {
                             if let Ok(device) = adapter_cloned.device(addr) {
@@ -6252,7 +6312,7 @@ impl Bluetooth {
             }
         }
 
-        self.wait_for_phone_aa_profile_request(bt_timeout, "after phone BT trigger", None)
+        self.wait_for_phone_aa_profile_request(bt_timeout, "after phone BT trigger")
             .await
     }
 
@@ -6408,6 +6468,31 @@ impl Bluetooth {
         self.current_index = (idx + 1) % addresses.len().max(1);
     }
 
+    /// Remember a phone which connected by itself. It may be a new one, not in `addresses` yet.
+    fn note_inbound(&mut self, addresses: &[Address], addr: Address) {
+        match addresses.iter().position(|a| *a == addr) {
+            Some(idx) => self.note_connected(addresses, idx),
+            None => self.last_connected = Some(addr),
+        }
+    }
+
+    /// Clear the pending call to `addr` in BlueZ, in the background: the phone which connected
+    /// meanwhile waits for our first message only for a few seconds.
+    fn cancel_dial(adapter: &Adapter, addr: Address) {
+        info!(
+            "{} 🧲 Another phone connected by itself, no longer calling {}",
+            NAME, addr
+        );
+        let Ok(device) = adapter.device(addr) else {
+            return;
+        };
+        tokio::spawn(async move {
+            if let Err(e) = device.disconnect().await {
+                debug!("{} {}: Disconnect() failed: {}", NAME, addr, e);
+            }
+        });
+    }
+
     /// `addresses` in the order a connection round starting at `start` tries them.
     fn in_connect_order(addresses: &[Address], start: usize) -> Vec<Address> {
         let n = addresses.len();
@@ -6418,6 +6503,7 @@ impl Bluetooth {
         adapter: &Adapter,
         addresses: &Vec<Address>,
         start_index: usize,
+        dialed: &DialedPhone,
     ) -> Result<usize> {
         let n = addresses.len();
 
@@ -6475,6 +6561,7 @@ impl Bluetooth {
                         BT_CONNECT_ATTEMPT_TIMEOUT_SECS.load(std::sync::atomic::Ordering::Relaxed);
                     let attempt_timeout = connect_attempt_timeout(attempt_limit);
                     let started = Instant::now();
+                    set_dialed_phone(dialed, Some(*addr));
                     match timeout(attempt_timeout, device.connect_profile(&HSP_AG_UUID)).await {
                         // After a pending attempt was aborted, BlueZ may still report success
                         // without the phone being connected; only trust it if the device is.
@@ -6534,6 +6621,7 @@ impl Bluetooth {
                             tokio::time::sleep(Duration::from_millis(500)).await;
                         }
                     }
+                    set_dialed_phone(dialed, None);
                 } else {
                     warn!(
                         "{} 🧲 Unable to connect to: {}{} device not paired",
@@ -8402,6 +8490,67 @@ mod tests {
         assert_eq!(Bluetooth::in_connect_order(&[a, b, c], 1), vec![b, c, a]);
         assert_eq!(Bluetooth::in_connect_order(&[a, b], 3), vec![b, a]);
         assert!(Bluetooth::in_connect_order(&[], 1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_phone_gets_through_while_calling_a_known_one() {
+        let known = Address::new([1, 0, 0, 0, 0, 0]);
+        let new = Address::new([2, 0, 0, 0, 0, 0]);
+        let dialed = DialedPhone::default();
+        let dial = async {
+            set_dialed_phone(&dialed, Some(known));
+            std::future::pending::<Result<usize>>().await
+        };
+        let inbound = async {
+            tokio::task::yield_now().await;
+            Ok((new, "stream"))
+        };
+        assert_eq!(
+            dial_or_accept(dial, inbound, &dialed).await.unwrap(),
+            FirstContact::Inbound {
+                addr: new,
+                stream: "stream",
+                abandoned: Some(known),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn call_to_the_phone_which_connects_is_finished_not_abandoned() {
+        let known = Address::new([1, 0, 0, 0, 0, 0]);
+        let dialed = DialedPhone::default();
+        let finished = AtomicBool::new(false);
+        let dial = async {
+            set_dialed_phone(&dialed, Some(known));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            finished.store(true, Ordering::Relaxed);
+            Ok(0)
+        };
+        let inbound = async {
+            tokio::task::yield_now().await;
+            Ok((known, ()))
+        };
+        assert_eq!(
+            dial_or_accept(dial, inbound, &dialed).await.unwrap(),
+            FirstContact::Inbound {
+                addr: known,
+                stream: (),
+                abandoned: None,
+            }
+        );
+        assert!(finished.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn answered_call_wins_without_an_inbound_connection() {
+        let dialed = DialedPhone::default();
+        let inbound = std::future::pending::<Result<(Address, ())>>();
+        assert_eq!(
+            dial_or_accept(async { Ok(1) }, inbound, &dialed)
+                .await
+                .unwrap(),
+            FirstContact::Dialed(1)
+        );
     }
 
     #[test]
