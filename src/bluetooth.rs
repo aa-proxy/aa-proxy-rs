@@ -6663,7 +6663,11 @@ impl Bluetooth {
         info.set_key(wifi_config.wpa_key);
         info.set_bssid(wifi_config.bssid);
         info.set_security_mode(SecurityMode::WPA2_PERSONAL);
-        info.set_access_point_type(AccessPointType::DYNAMIC);
+        info.set_access_point_type(if wifi_config.static_ap {
+            AccessPointType::STATIC
+        } else {
+            AccessPointType::DYNAMIC
+        });
         stage += 1;
         send_message(stream, stage, MessageId::WifiInfoResponse, info).await?;
         stage += 1;

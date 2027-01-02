@@ -543,6 +543,18 @@ You can easily download the log file via the [embedded web interface](#embedded-
 The log archive also contains `aa-proxy-console.txt`, the recent lines kept in
 RAM, see [Console logs](#console-logs).
 
+### The phone takes long to join the Wi-Fi
+While the phone is still connected to another Wi-Fi network (e.g. at home), its search for the
+hotspot can take 7 seconds or more, and Android Auto repeats it when it runs out of time. With
+`wifi_static_ap = true` aa-proxy-rs tells the phone that the hotspot keeps its name, password and
+MAC address. Android Auto then remembers the hotspot and its channel, and looks only there from the
+second connection on.
+
+The option is experimental, off by default and applied when aa-proxy-rs starts. Leave it off on a
+board whose Wi-Fi MAC address changes between boots. Measured on a Raspberry Pi Zero 2 W with a
+Galaxy Z Fold 6 on its home Wi-Fi: joining took 8-19 s before, and 1-6 s
+in six of seven connections after (12 s in the other one).
+
 ### Settings for specific head units
 Some head units need a few options changed. The
 [Head unit notes](https://aa-proxy.github.io/docs/head-units) in the documentation describe them,
