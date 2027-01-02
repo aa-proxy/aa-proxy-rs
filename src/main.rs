@@ -494,6 +494,7 @@ fn init_wifi_config(cfg: &AppConfig) -> Result<WifiConfig> {
         ssid: cfg.ssid.clone(),
         bssid,
         wpa_key: cfg.effective_wpa_passphrase().to_string(),
+        static_ap: cfg.wifi_static_ap,
     })
 }
 

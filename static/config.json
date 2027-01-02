@@ -30,6 +30,11 @@
           "description": "Wi-Fi channel number (IEEE 802.11)",
           "advanced": true
         },
+        "wifi_static_ap": {
+          "typ": "boolean",
+          "description": "EXPERIMENTAL: Tell the phone that this hotspot keeps its name, password and MAC address, so Android Auto may remember it and join faster. Leave it off on boards whose Wi-Fi MAC address changes between boots. Applied at startup. Default: false.",
+          "advanced": true
+        },
         "iface": {
           "typ": "string",
           "description": "WLAN / Wi-Fi hotspot interface (for obtaining IP and BSSID)",

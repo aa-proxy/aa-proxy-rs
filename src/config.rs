@@ -53,6 +53,7 @@ pub struct WifiConfig {
     pub ssid: String,
     pub bssid: String,
     pub wpa_key: String,
+    pub static_ap: bool,
 }
 
 pub fn empty_string_as_none<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -900,6 +901,10 @@ pub struct AppConfig {
     pub band: String,
     pub country_code: String,
     pub channel: u8,
+    /// Tell the phone that the hotspot keeps its name, password and MAC (access point type STATIC
+    /// instead of DYNAMIC), so Android Auto may remember it and find it faster. Default: false.
+    #[serde(default)]
+    pub wifi_static_ap: bool,
     pub ssid: String,
     pub wpa_passphrase: String,
     pub eth_mode: String,
@@ -1391,6 +1396,7 @@ impl Default for AppConfig {
                 "2.4".to_string()
             },
             country_code: "US".to_string(),
+            wifi_static_ap: false,
             channel: if supports_5ghz_wifi_cached(&iw_cache) {
                 // Eventually: Add check for 6 GHz
                 36
@@ -1874,6 +1880,7 @@ impl AppConfig {
         doc["band"] = value(self.band.to_string());
         doc["country_code"] = value(&self.country_code);
         doc["channel"] = value(self.channel as i64);
+        doc["wifi_static_ap"] = value(self.wifi_static_ap);
         doc["ssid"] = value(&self.ssid);
         doc["wpa_passphrase"] = value(&self.wpa_passphrase);
         doc["eth_mode"] = value(&self.eth_mode);
